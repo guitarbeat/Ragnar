@@ -1529,7 +1529,12 @@ function showTab(tabName) {
     if (tabName === 'config') {
         try { refreshSensingInstallCard(); syncRusenseTabToggle(); syncTerminalToggle(); syncMeshTabToggle(); } catch (e) { /* ignore */ }
         try { showConfigSubtab(localStorage.getItem('cfg-subtab') || 'system'); } catch (e) { /* ignore */ }
+        try { loadMpi3501LcdCard(); } catch (e) { /* ignore */ }
     }
+    if (tabName === 'controls') {
+        try { loadControls(); } catch (e) { /* ignore */ }
+    }
+
 
     const mobileMenu = document.getElementById('mobile-menu');
     if (mobileMenu) {
@@ -17490,6 +17495,9 @@ async function loadConfigData() {
         // Load on-screen kiosk state + service badge
         loadKioskState();
 
+        // Load MPI3501 SPI LCD (fb0) card (hidden when no fb0 panel)
+        loadMpi3501LcdCard();
+
         // Load scan intensity profile + dropdown
         loadScanIntensity();
 
@@ -25617,6 +25625,174 @@ document.addEventListener('DOMContentLoaded', () => {
     scState.timer = setInterval(scTick, 1000);
 });
 
+// ============================================================================
+// CONTROLS TAB (LCD orientation + backlight)
+// ============================================================================
+async function loadControls() {
+    try {
+        const st = await fetchAPI('/api/controls/state');
+        const box = document.getElementById('controls-orientation');
+        if (box) {
+            box.innerHTML = '';
+            (st.orientations || []).forEach(function (o) {
+                const b = document.createElement('button');
+                const active = (o.value === st.screen_reversed);
+                b.textContent = o.label;
+                b.className = 'px-4 py-3 rounded-lg font-semibold transition-colors ' +
+                    (active ? 'bg-Ragnar-600 text-white' : 'bg-slate-800 text-gray-300 hover:bg-slate-700');
+                b.onclick = function () { setOrientation(o.value); };
+                box.appendChild(b);
+            });
+        }
+        _renderBacklightBtn(st.backlight_on);
+        const s = document.getElementById('controls-status');
+        if (s) s.textContent = 'Current: ' + (st.orientation_label || '') +
+            ' \u00b7 backlight ' + (st.backlight_on ? 'on' : 'off');
+    } catch (e) {
+        /* fetchAPI already logs + handles 401 */
+    }
+}
+
+function _renderBacklightBtn(on) {
+    const btn = document.getElementById('controls-backlight-btn');
+    if (!btn) return;
+    btn.dataset.on = on ? '1' : '0';
+    btn.textContent = on ? 'On' : 'Off';
+    btn.className = 'px-5 py-2 rounded-lg font-semibold transition-colors ' +
+        (on ? 'bg-green-600 hover:bg-green-500 text-white'
+            : 'bg-slate-700 hover:bg-slate-600 text-gray-200');
+}
+
+async function setOrientation(value) {
+    try {
+        await postAPI('/api/controls/orientation', { value: value });
+        showNotification('Orientation updated', 'success');
+        loadControls();
+        loadMpi3501LcdCard();
+    } catch (e) {
+        showNotification('Orientation change failed', 'error');
+    }
+}
+
+async function toggleBacklight() {
+    const btn = document.getElementById('controls-backlight-btn');
+    const on = !(btn && btn.dataset.on === '1');
+    try {
+        await postAPI('/api/controls/backlight', { on: on });
+        _renderBacklightBtn(on);
+        loadControls();
+        loadMpi3501LcdCard();
+    } catch (e) {
+        showNotification('Backlight change failed', 'error');
+    }
+}
+
+// ============================================================================
+// SYSTEM TAB: MPI3501 SPI LCD (fb0) CARD
+// Shares /api/controls/* with the Controls tab; status from /api/lcd/status.
+// ============================================================================
+let _lcdLastStatus = null;
+
+function _lcdSetText(id, text) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+}
+
+async function loadMpi3501LcdCard() {
+    const card = document.getElementById('mpi3501-lcd-card');
+    if (!card) return;
+    let st;
+    try {
+        st = await fetchAPI('/api/lcd/status');
+    } catch (e) {
+        return; /* fetchAPI already logs + handles 401 */
+    }
+    _lcdLastStatus = st;
+    card.classList.toggle('hidden', !st || !st.present);
+    if (!st || !st.present) return;
+
+    const badge = document.getElementById('lcd-status-badge');
+    if (badge) {
+        badge.textContent = st.active ? 'active' : 'inactive';
+        badge.className = 'text-xs px-2 py-0.5 rounded ' +
+            (st.active ? 'bg-green-700 text-green-100' : 'bg-red-800 text-red-100');
+    }
+    const size = (st.fb0_size || '').replace(',', '×');
+    _lcdSetText('lcd-info-size', size || 'n/a');
+    _lcdSetText('lcd-info-vtcon', st.vtcon1_bind === '0' ? 'unbound (0)'
+        : (st.vtcon1_bind === '1' ? 'bound (1)' : (st.vtcon1_bind || 'n/a')));
+    _lcdSetText('lcd-info-orientation', (st.orientation_label || '') + ' (' + st.orientation + '°)');
+    _lcdSetText('lcd-info-backlight', st.backlight ? 'ON' : 'OFF');
+    _lcdSetText('lcd-info-frames', st.last_frame_age_s == null
+        ? 'No frame drawn yet'
+        : (st.frames + ' frames · last ' + st.last_frame_age_s + 's ago'));
+
+    const box = document.getElementById('lcd-orientation-btns');
+    if (box) {
+        box.innerHTML = '';
+        (st.orientations || []).forEach(function (o) {
+            const b = document.createElement('button');
+            const on = (o.value === st.orientation);
+            b.textContent = o.label + ' ' + o.value + '°';
+            b.className = 'px-2 py-1 rounded text-xs transition-colors ' +
+                (on ? 'bg-Ragnar-600 text-white' : 'bg-slate-800 text-gray-300 hover:bg-slate-700');
+            b.onclick = function () { setLcdOrientation(o.value); };
+            box.appendChild(b);
+        });
+    }
+    const bl = document.getElementById('lcd-backlight-btn');
+    if (bl) {
+        bl.textContent = st.backlight ? 'Backlight: ON' : 'Backlight: OFF';
+        bl.className = 'px-2 py-0.5 rounded text-xs ' + (st.backlight
+            ? 'bg-green-600 hover:bg-green-500 text-white'
+            : 'bg-slate-700 hover:bg-slate-600 text-gray-200');
+    }
+}
+
+async function setLcdOrientation(value) {
+    try {
+        await postAPI('/api/controls/orientation', { value: value });
+        showNotification('LCD orientation updated', 'success');
+    } catch (e) {
+        showNotification('Orientation change failed', 'error');
+    }
+    loadMpi3501LcdCard();
+}
+
+async function toggleLcdBacklight() {
+    const on = !(_lcdLastStatus && _lcdLastStatus.backlight);
+    try {
+        await postAPI('/api/controls/backlight', { on: on });
+        showNotification('LCD backlight ' + (on ? 'on' : 'off'), 'success');
+    } catch (e) {
+        showNotification('Backlight change failed', 'error');
+    }
+    loadMpi3501LcdCard();
+}
+
+async function runLcdDiagnose() {
+    const btn = document.getElementById('lcd-diagnose-btn');
+    const out = document.getElementById('lcd-diagnose-report');
+    if (btn) { btn.disabled = true; btn.textContent = 'Diagnosing…'; }
+    if (out) { out.classList.remove('hidden'); out.textContent = 'Checking framebuffer, service and backlight…'; }
+    try {
+        await loadMpi3501LcdCard();
+        const st = _lcdLastStatus;
+        if (!st) throw new Error('no status');
+        const lines = (st.checks || []).map(function (c) {
+            return (c.ok ? '[ OK ] ' : '[FAIL] ') + c.name + ' — ' + c.detail;
+        });
+        const failed = (st.checks || []).filter(function (c) { return !c.ok; }).length;
+        lines.push('');
+        lines.push(failed ? (failed + ' check(s) failed.') : 'All checks passed.');
+        if (out) { out.textContent = lines.join('\n'); out.scrollTop = 0; }
+    } catch (e) {
+        if (out) out.textContent = 'Could not read LCD status: ' + (e.message || e);
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = 'Diagnose'; }
+    }
+}
+
 async function fetchAPI(endpoint, options = {}) {
     try {
         const response = await networkAwareFetch(endpoint, options);
@@ -31780,6 +31956,10 @@ function ulfPlaybookDesc() {
     // Wireless playbooks take a monitor interface, not an IP scope — toggle the inputs.
     const sw = document.getElementById('ulf-scope-wrap'), ww = document.getElementById('ulf-wireless-wrap');
     if (sw && ww) { sw.classList.toggle('hidden', !!p.wireless); ww.classList.toggle('hidden', !p.wireless); }
+    const scInput = document.getElementById('ulf-scope');
+    if (scInput) scInput.placeholder = p.auto_scope
+        ? "Auto: this Pi's LAN subnet (blank = auto)"
+        : '192.168.1.0/24';
     const steps = (p.steps || []).map(s => s.phase + '/' + s.action + (s.active ? '*' : '')).join('  →  ');
     desc.innerHTML = _esc(p.description || '') + '<br><span class="text-gray-600">' + _esc(steps) +
         (p.active_steps ? '   ·   * = active step (runs when active assessment is on)' : '') + '</span>';
@@ -31861,7 +32041,7 @@ function ulfLoadTargetsFile(input) {
 }
 function ulfClearTargetsFile() {
     ulfScopeTargets = null;
-    const sc = document.getElementById('ulf-scope'); if (sc) { sc.disabled = false; sc.placeholder = '192.168.1.0/24'; }
+    const sc = document.getElementById('ulf-scope'); if (sc) { sc.disabled = false; sc.placeholder = 'Auto (local subnet) or 192.168.1.0/24'; }
     const st = document.getElementById('ulf-scope-file-status'); if (st) st.textContent = '';
     const fi = document.getElementById('ulf-scope-file'); if (fi) fi.value = '';
 }
@@ -31887,6 +32067,9 @@ function ulfStartRun() {
         if (channel) body.channel = channel;
     } else if (ulfScopeTargets && ulfScopeTargets.length) {
         body.targets = ulfScopeTargets;
+    } else if (sel && sel.auto_scope) {
+        // Blank (or any entered) scope → the engine uses this Pi's LAN subnet.
+        if (scope) body.scope = scope;
     } else if (scope) {
         body.scope = scope;
     } else {

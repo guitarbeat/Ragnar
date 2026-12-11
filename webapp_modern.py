@@ -11136,6 +11136,206 @@ def get_status():
         return jsonify({'error': str(e)}), 500
 
 
+# ---------------------------------------------------------------------------
+# Controls tab: quick LCD orientation + backlight
+# The web server runs inside the root ragnar.service process that also drives
+# the MPI3501 panel, so these endpoints touch GPIO and the live render config
+# directly -- no sudo/helper needed.
+# ---------------------------------------------------------------------------
+_CONTROLS_ORIENTATIONS = [
+    {"value": 0,   "label": "Landscape"},
+    {"value": 180, "label": "Landscape (flipped)"},
+    {"value": 90,  "label": "Portrait"},
+    {"value": 270, "label": "Portrait (flipped)"},
+]
+_CONTROLS_ORIENTATION_LABELS = {o["value"]: o["label"] for o in _CONTROLS_ORIENTATIONS}
+_BACKLIGHT_GPIO = "22"
+_PINCTRL_BIN = "/usr/local/bin/pinctrl"
+
+
+def _controls_backlight_get():
+    """Read the GPIO22 TFT backlight level. Falls back to the saved intent."""
+    try:
+        out = subprocess.run([_PINCTRL_BIN, "get", _BACKLIGHT_GPIO],
+                             capture_output=True, text=True, timeout=5).stdout.lower()
+        if "| hi" in out or " dh" in out:
+            return True
+        if "| lo" in out or " dl" in out:
+            return False
+    except Exception as exc:
+        logger.debug(f"[controls] backlight get failed: {exc}")
+    return bool(shared_data.config.get("lcd_backlight_on", True))
+
+
+def _controls_backlight_set(on):
+    subprocess.run([_PINCTRL_BIN, "set", _BACKLIGHT_GPIO, "op", "dh" if on else "dl"],
+                   check=True, timeout=5)
+
+
+@app.route('/api/controls/state', methods=['GET'])
+def controls_state():
+    from shared import normalize_rotation
+    rot = normalize_rotation(shared_data.config.get('screen_reversed', 0))
+    return jsonify({
+        'success': True,
+        'screen_reversed': rot,
+        'orientation_label': _CONTROLS_ORIENTATION_LABELS.get(rot, str(rot)),
+        'orientations': _CONTROLS_ORIENTATIONS,
+        'backlight_on': _controls_backlight_get(),
+    })
+
+
+@app.route('/api/controls/orientation', methods=['POST'])
+def controls_orientation():
+    from shared import normalize_rotation
+    data = request.get_json(silent=True) or {}
+    try:
+        val = normalize_rotation(int(data.get('value')))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'error': 'value must be 0, 90, 180 or 270'}), 400
+    if val not in _CONTROLS_ORIENTATION_LABELS:
+        return jsonify({'success': False, 'error': 'value must be 0, 90, 180 or 270'}), 400
+    # Live-apply: the renderer re-reads screen_reversed from config every frame
+    # (ragnar_with_eink_fb._sync_orientation), so this takes effect within ~1s
+    # with no restart. Mirror onto shared_data for the screenshot path too.
+    shared_data.config['screen_reversed'] = val
+    try:
+        shared_data.save_config()
+    except Exception as exc:
+        logger.debug(f"[controls] save_config after orientation failed: {exc}")
+    try:
+        shared_data.screen_reversed = val
+    except Exception as exc:
+        logger.debug(f"[controls] set screen_reversed attr failed: {exc}")
+    return jsonify({'success': True, 'screen_reversed': val,
+                    'orientation_label': _CONTROLS_ORIENTATION_LABELS[val]})
+
+
+@app.route('/api/controls/backlight', methods=['POST'])
+def controls_backlight():
+    data = request.get_json(silent=True) or {}
+    on = bool(data.get('on'))
+    try:
+        _controls_backlight_set(on)
+    except Exception as exc:
+        logger.warning(f"[controls] backlight set failed: {exc}")
+        return jsonify({'success': False, 'error': f'could not set backlight: {exc}'}), 500
+    shared_data.config['lcd_backlight_on'] = on
+    try:
+        shared_data.save_config()
+    except Exception as exc:
+        logger.debug(f"[controls] save_config after backlight failed: {exc}")
+    return jsonify({'success': True, 'backlight_on': on})
+
+
+# ---------------------------------------------------------------------------
+# System tab: MPI3501 SPI LCD (fb0) card. Read-only status + health checks for
+# the 3.5" ili9486 DRM framebuffer driven by ragnar_with_eink_fb.py. Only
+# fixed sysfs paths and fixed argv are read -- no user input reaches a shell.
+# ---------------------------------------------------------------------------
+_LCD_FB_SYS = "/sys/class/graphics/fb0"
+_LCD_FB_DEV = "/dev/fb0"
+_LCD_DRIVER_ENTRY = "ragnar_with_eink_fb.py"
+_LCD_STALE_S = 30
+
+
+def _lcd_read(path, default=None):
+    try:
+        with open(path, "r") as fh:
+            return fh.read().strip()
+    except Exception:
+        return default
+
+
+def _lcd_fbcon_binds():
+    """Return [(vtconN, name, bind)] for every virtual console driver."""
+    out = []
+    base = "/sys/class/vtconsole"
+    try:
+        for name in sorted(os.listdir(base)):
+            label = _lcd_read(os.path.join(base, name, "name"), "") or ""
+            bind = _lcd_read(os.path.join(base, name, "bind"))
+            out.append((name, label, bind))
+    except Exception:
+        pass
+    return out
+
+
+def _lcd_service_state(unit):
+    try:
+        return subprocess.run(["systemctl", "is-active", unit], capture_output=True,
+                              text=True, timeout=3).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _lcd_status():
+    from shared import normalize_rotation
+    present = os.path.exists(_LCD_FB_DEV)
+    fb_name = _lcd_read(os.path.join(_LCD_FB_SYS, "name")) if present else None
+    size = _lcd_read(os.path.join(_LCD_FB_SYS, "virtual_size")) if present else None
+    try:
+        main_file = os.path.basename(getattr(sys.modules.get("__main__"), "__file__", "") or "")
+    except Exception:
+        main_file = ""
+    driver_running = main_file == _LCD_DRIVER_ENTRY
+    vtcon1 = _lcd_read("/sys/class/vtconsole/vtcon1/bind")
+    fbcon_bound = [n for n, label, b in _lcd_fbcon_binds()
+                   if "frame buffer" in label.lower() and b == "1"]
+    last_blit = getattr(shared_data, "fb_last_blit", None)
+    age = round(time.time() - last_blit, 1) if last_blit else None
+    frames = int(getattr(shared_data, "fb_frames", 0) or 0)
+    rot = normalize_rotation(shared_data.config.get("screen_reversed", 0))
+    backlight = _controls_backlight_get()
+    service = _lcd_service_state("ragnar.service")
+    kiosk = _lcd_service_state("ragnar-kiosk.service")
+    fresh = age is not None and age <= _LCD_STALE_S
+    active = bool(present and driver_running and fresh)
+    checks = [
+        ("fb0 device present", present,
+         _LCD_FB_DEV if present else "missing - check dtoverlay=piscreen,drm"),
+        ("fb0 driver is ili9486", bool(fb_name and "ili9486" in fb_name.lower()), fb_name or "n/a"),
+        ("fb0 size 480x320", size in ("480,320", "320,480"), size or "n/a"),
+        ("Ragnar fb entrypoint running", driver_running, main_file or "unknown"),
+        ("Frames reaching the glass", fresh,
+         f"{frames} frames, last {age}s ago" if age is not None else "no frame yet"),
+        ("Text console off the panel (fbcon unbound)", not fbcon_bound,
+         "vtcon1 bind=" + str(vtcon1) + (" (bound: " + ", ".join(fbcon_bound) + ")" if fbcon_bound else "")),
+        ("ragnar.service active", service == "active", service),
+        ("Chromium kiosk not owning the glass", kiosk != "active", "ragnar-kiosk.service " + kiosk),
+        ("Backlight (GPIO22)", backlight, "on" if backlight else "off"),
+    ]
+    last_err = getattr(shared_data, "fb_last_error", None)
+    if last_err:
+        checks.append(("Last blit error", False, str(last_err)[:200]))
+    return {
+        "success": True,
+        "present": present,
+        "active": active,
+        "driver": fb_name,
+        "fb0_size": size,
+        "vtcon1_bind": vtcon1,
+        "orientation": rot,
+        "orientation_label": _CONTROLS_ORIENTATION_LABELS.get(rot, str(rot)),
+        "orientations": _CONTROLS_ORIENTATIONS,
+        "backlight": backlight,
+        "service": service,
+        "service_exec": main_file or None,
+        "frames": frames,
+        "last_frame_age_s": age,
+        "checks": [{"name": n, "ok": bool(ok), "detail": d} for n, ok, d in checks],
+    }
+
+
+@app.route('/api/lcd/status', methods=['GET'])
+def lcd_status():
+    try:
+        return jsonify(_lcd_status())
+    except Exception as exc:
+        logger.warning(f"[lcd] status failed: {exc}")
+        return jsonify({"success": False, "present": False, "error": str(exc)}), 500
+
+
 @app.route('/api/config', methods=['GET'])
 def get_config():
     """Get current configuration"""

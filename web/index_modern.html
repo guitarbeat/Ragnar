@@ -878,6 +878,9 @@
                     <button onclick="showTab('system')" class="nav-btn px-3 py-1.5 rounded-lg hover:bg-slate-700 transition-colors text-[15px] whitespace-nowrap" data-tab="system">
                         System
                     </button>
+                    <button onclick="showTab('controls')" class="nav-btn px-3 py-1.5 rounded-lg hover:bg-slate-700 transition-colors text-[15px] whitespace-nowrap" data-tab="controls">
+                        Controls
+                    </button>
                     <button onclick="showTab('connect')" class="nav-btn px-3 py-1.5 rounded-lg hover:bg-slate-700 transition-colors text-[15px] whitespace-nowrap" data-tab="connect">
                         Connect
                     </button>
@@ -926,6 +929,7 @@
                 <button onclick="showTab('epaper')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 requires-display">Display</button>
                 <button onclick="showTab('files')" data-tab="files" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Files</button>
                 <button onclick="showTab('system')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">System</button>
+                <button onclick="showTab('controls')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Controls</button>
                 <button onclick="showTab('connect')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Connect</button>
                 <button onclick="showTab('mesh')" class="mesh-nav block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Ragnar Mesh</button>
                 <button onclick="showTab('terminal')" class="terminal-nav hidden block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700" data-tab="terminal">Terminal</button>
@@ -6140,8 +6144,8 @@
                             <select id="ulf-playbook" onchange="ulfPlaybookDesc()" class="w-full bg-slate-800 rounded px-2 py-2 text-sm"></select>
                         </div>
                         <div id="ulf-scope-wrap">
-                            <label class="block text-xs text-gray-400 mb-1">Scope (IP / CIDR / host)</label>
-                            <input id="ulf-scope" placeholder="192.168.1.0/24" class="w-full bg-slate-800 rounded px-2 py-2 text-sm">
+                            <label class="block text-xs text-gray-400 mb-1">Scope (IP / CIDR / host; blank = auto on auto-scope playbooks)</label>
+                            <input id="ulf-scope" placeholder="Auto (local subnet) or 192.168.1.0/24" class="w-full bg-slate-800 rounded px-2 py-2 text-sm">
                             <div class="flex items-center gap-2 mt-1 text-xs text-gray-400">
                                 <label class="underline cursor-pointer">… or load a targets file
                                     <input type="file" id="ulf-scope-file" accept=".txt,.lst,.list,text/plain" class="hidden" onchange="ulfLoadTargetsFile(this)">
@@ -8465,6 +8469,31 @@
         </div>
 
         <!-- Config Tab -->
+        <div id="controls-tab" class="tab-content hidden">
+            <div class="flex items-center justify-between mb-6">
+                <h2 class="text-2xl font-bold">Controls</h2>
+                <span id="controls-status" class="text-xs text-gray-400"></span>
+            </div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="glass rounded-xl p-6">
+                    <h3 class="text-xl font-semibold mb-1">LCD Orientation</h3>
+                    <p class="text-sm text-gray-400 mb-4">Rotate the physical screen. Applies live &mdash; no reboot.</p>
+                    <div id="controls-orientation" class="grid grid-cols-2 gap-3">
+                        <p class="text-sm text-gray-500 col-span-2">Loading&hellip;</p>
+                    </div>
+                </div>
+                <div class="glass rounded-xl p-6">
+                    <h3 class="text-xl font-semibold mb-1">LCD Backlight</h3>
+                    <p class="text-sm text-gray-400 mb-4">Turn the panel's backlight on or off. Applies live and is remembered across reboot.</p>
+                    <div class="flex items-center justify-between p-3 bg-slate-800 bg-opacity-50 rounded-lg">
+                        <span class="text-gray-300 font-medium">Backlight</span>
+                        <button id="controls-backlight-btn" onclick="toggleBacklight()" class="px-5 py-2 rounded-lg font-semibold transition-colors bg-slate-700 text-gray-200">&mdash;</button>
+                    </div>
+                    <p class="text-xs text-gray-500 mt-3">This panel (MPI3501) has an on/off backlight and doesn't support dimming.</p>
+                </div>
+            </div>
+        </div>
+        
         <div id="config-tab" class="tab-content hidden">
             <div class="glass rounded-xl p-6">
                 <div class="flex items-center justify-between mb-6">
@@ -8858,6 +8887,38 @@
                             </div>
                             <div id="kiosk-status-message" class="text-xs mt-2 hidden"></div>
                             <pre id="kiosk-doctor-report" class="hidden mt-3 max-h-64 overflow-auto rounded bg-black/50 p-2 text-xs text-gray-300 whitespace-pre-wrap"></pre>
+                        </div>
+
+                        <!-- MPI3501 SPI LCD (fb0) Card. Sits beside On-screen Display:
+                             that card is the HDMI/DSI Chromium kiosk, this one is the 3.5"
+                             ili9486 SPI framebuffer Ragnar draws to directly (no X11).
+                             Hidden unless /api/lcd/status reports a /dev/fb0 panel. -->
+                        <div id="mpi3501-lcd-card" class="glass rounded-lg p-4 hidden">
+                            <div class="flex items-center justify-between mb-3">
+                                <h4 class="font-medium">MPI3501 SPI LCD <span class="text-gray-500 font-normal">(fb0)</span></h4>
+                                <span id="lcd-status-badge" class="text-xs px-2 py-0.5 rounded bg-gray-700 text-gray-300">checking…</span>
+                            </div>
+                            <div class="text-sm text-gray-400 mb-3">
+                                3.5" SPI framebuffer display (480×320) driven directly by Ragnar without X11/Chromium.
+                            </div>
+                            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3 text-xs">
+                                <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Resolution</div><div id="lcd-info-size" class="text-gray-200 font-medium">—</div></div>
+                                <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Console (vtcon1)</div><div id="lcd-info-vtcon" class="text-gray-200 font-medium">—</div></div>
+                                <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Orientation</div><div id="lcd-info-orientation" class="text-gray-200 font-medium">—</div></div>
+                                <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Backlight</div><div id="lcd-info-backlight" class="text-gray-200 font-medium">—</div></div>
+                            </div>
+                            <label class="text-xs text-gray-500 block mb-1">Orientation</label>
+                            <div id="lcd-orientation-btns" class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3"></div>
+                            <div class="flex items-center justify-between pt-2 border-t border-gray-700/50">
+                                <span id="lcd-info-frames" class="text-xs text-gray-500">—</span>
+                                <div class="flex items-center gap-2">
+                                    <button id="lcd-backlight-btn" onclick="toggleLcdBacklight()"
+                                            class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-gray-200 text-xs">Backlight</button>
+                                    <button id="lcd-diagnose-btn" onclick="runLcdDiagnose()"
+                                            class="px-2 py-0.5 rounded bg-slate-600 hover:bg-slate-500 text-white text-xs">Diagnose</button>
+                                </div>
+                            </div>
+                            <pre id="lcd-diagnose-report" class="hidden mt-3 max-h-64 overflow-auto rounded bg-black/50 p-2 text-xs text-gray-300 whitespace-pre-wrap"></pre>
                         </div>
 
                         <!-- Wardriving on Boot Card -->
@@ -10266,7 +10327,7 @@
     <!-- JavaScript -->
     <script src="/web/scripts/skyview.js?v=20260822-mobile-opacity"></script>
     <script src="/web/scripts/skyview_vr.js?v=20260822-rich-info-panel"></script>
-    <script src="/web/scripts/ragnar_modern.js?v=20261211-http-v22-modbus-v4"></script>
+    <script src="/web/scripts/ragnar_modern.js?v=20261211-http-v22-modbus-v4-lcd2"></script>
 
 
 
