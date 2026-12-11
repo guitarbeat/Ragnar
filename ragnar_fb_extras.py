@@ -113,8 +113,14 @@ TILES = (
     ("coinnbr", "Coins", "coins", "gold"),
     ("levelnbr", "Level", "level", "ink"),
 )
-HEADER_H = 32
-FOOTER_H = 24
+# Chrome band heights. Status bar lives at the TOP; title bar at the BOTTOM
+# (Arron 2026-12-11: swap the old header/footer positions).
+TITLE_H = 32
+STATUS_H = 24          # landscape single-line status
+STATUS_H_PORTRAIT = 40 # portrait two-line status
+# Back-compat aliases used by older tests / callers.
+HEADER_H = TITLE_H
+FOOTER_H = STATUS_H
 
 
 # ---------------------------------------------------------------- orientation
@@ -665,12 +671,84 @@ def draw_battery(draw, x, y, pct, charging, on, frame, text, font):
     return bw + 6 + int(font.getlength(label))
 
 
-def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True):
-    """Top chrome: gold name, outlined AUTO/MANUAL badge, then (right) Wi-Fi
-    name + signal bars and battery. Battery only when a real one is read."""
+def status_bar_height(W, H) -> int:
+    """Pixel height of the top status chrome for this canvas."""
+    return STATUS_H if W >= H else STATUS_H_PORTRAIT
+
+
+def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, show_tailscale=False):
+    """TOP chrome: dashboard URL, clock, page n/3, optional TS chip + SSID.
+
+    Portrait is two lines (URL + time, then Wi-Fi name + page). `hide_url`
+    drops the left URL when the page body already shows it. Returns the
+    bottom y of the bar (body starts just below).
+    """
+    net = net or {}
+    hdr = hdr or {}
+    inset = PP_AVATAR_INSET
+    f = _font(disp, "ArialB.TTF", 13)
+    ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
+    ip = net.get("lan_ip") or ""
+    url = f"{ip}:8000" if ip else "no network"
+    idx = PAGES.index(page) + 1 if page in PAGES else 1
+    pg = f"{PAGE_TITLES.get(page, 'Dashboard')} {idx}/{len(PAGES)}"
+    stamp = _local_now().strftime("%I:%M %p").lstrip("0")
+    ts_on = bool(net.get("tailscale_ip"))
+    if W >= H:
+        bot = STATUS_H
+        y = bot / 2 + 1
+        left_x = inset
+        if show_tailscale:
+            chip = "TS" if ts_on else "TS—"
+            chip_f = _font(disp, "ArialB.TTF", 11)
+            cw = int(chip_f.getlength(chip) + 10)
+            _rrect(draw, (inset, y - 8, inset + cw, y + 8), 5,
+                   fill=_c(disp, draw, "good" if ts_on else "bad"))
+            draw.text((inset + cw / 2, y), chip, font=chip_f,
+                      fill=(0, 0, 0), anchor="mm")
+            left_x = inset + cw + 8
+        if not hide_url:
+            draw.text((left_x, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+        right = f"{pg}    {stamp}"
+        draw.text((W - inset, y), right, font=f, fill=dim, anchor="rm")
+        draw.line((inset, bot, W - inset, bot), fill=_c(disp, draw, "frame"))
+        return bot
+    bot = STATUS_H_PORTRAIT
+    y1, y2 = 11, 29
+    if not hide_url:
+        draw.text((inset, y1), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+    draw.text((W - inset, y1), stamp, font=f, fill=dim, anchor="rm")
+    left2 = inset
+    if show_tailscale:
+        chip = "TS" if ts_on else "TS—"
+        chip_f = _font(disp, "ArialB.TTF", 11)
+        cw = int(chip_f.getlength(chip) + 10)
+        _rrect(draw, (inset, y2 - 8, inset + cw, y2 + 8), 5,
+               fill=_c(disp, draw, "good" if ts_on else "bad"))
+        draw.text((inset + cw / 2, y2), chip, font=chip_f, fill=(0, 0, 0), anchor="mm")
+        left2 = inset + cw + 8
+    ssid = hdr.get("ssid") or net.get("ssid") or ""
+    draw.text((left2, y2), clip_text(f, ssid, W // 2 - left2), font=f, fill=dim, anchor="lm")
+    draw.text((W - inset, y2), pg, font=f, fill=dim, anchor="rm")
+    draw.line((inset, bot, W - inset, bot), fill=_c(disp, draw, "frame"))
+    return bot
+
+
+def draw_title_bar(disp, image, draw, W, H, subtitle=None, hdr=None, show_badge=True):
+    """BOTTOM chrome: gold Viking name + Wi-Fi bars + battery.
+
+    Divider sits on the top edge of the band. Returns that top y (body ends
+    just above). Battery only when a real one is read.
+    """
     sd = disp.shared_data
     hdr = hdr or {}
     inset = PP_AVATAR_INSET
+    band_top = H - TITLE_H
+    # Vertical offsets inside the band (same relative positions as the old top header).
+    y_name = band_top + 4
+    y_mid = band_top + 15.5
+    y_bat = band_top + 11
+    y_bars = band_top + 22
     name_font = _font(disp, "Viking.TTF", 20, fallback="Arial.ttf")
     small = _font(disp, "ArialB.TTF", 13)
     chip_font = _font(disp, "ArialB.TTF", 12)
@@ -679,14 +757,13 @@ def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True):
     chip_w = chip_font.getlength(chip) + 14
     ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
 
-    # Right-hand block, built right to left.
     x = W - inset
     bat = hdr.get("battery_pct")
     if bat is not None:
         used = int(small.getlength(f"{int(round(bat))}%")) + 30
         x -= used
         col = "good" if (hdr.get("charging") or bat > 30) else ("warn" if bat > 15 else "bad")
-        draw_battery(draw, x, 11, bat, hdr.get("charging"), _c(disp, draw, col), _c(disp, draw, "frame"), ink, small)
+        draw_battery(draw, x, y_bat, bat, hdr.get("charging"), _c(disp, draw, col), _c(disp, draw, "frame"), ink, small)
         x -= 12
     lvl = wifi_level(hdr.get("dbm")) if hdr.get("dbm") is not None else None
     ssid = hdr.get("ssid") or ""
@@ -694,13 +771,11 @@ def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True):
         lvl = 2
     if lvl is not None or ssid:
         x -= 19
-        draw_wifi_bars(draw, x, 22, lvl or 0, _c(disp, draw, "good"), _c(disp, draw, "frame"))
+        draw_wifi_bars(draw, x, y_bars, lvl or 0, _c(disp, draw, "good"), _c(disp, draw, "frame"))
         x -= 6
     # Prefer the unit's full Viking name whenever the row has room for it. The
-    # mode badge has moved to the body on the dashboard; on Network/System the
-    # page chip stays only when the full name still fits beside it. If dropping
-    # that chip is what lets the full name fit, drop it (the footer already
-    # names the page) rather than fall back to the 'FIRSTNAME I' abbreviation.
+    # mode badge rides in the body on the dashboard; on Network/System the page
+    # chip stays only when the full name still fits beside it.
     cfg = getattr(sd, "config", None) or {}
     full = " ".join(str(cfg.get("mesh_viking_name") or "").split()).upper()
     want_full = bool(cfg.get("mesh_enabled") and full)
@@ -718,80 +793,35 @@ def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True):
             name_font = _font(disp, "Viking.TTF", sz)
             if name_font.getlength(title) <= max(60, left_max):
                 break
-    draw.text((inset, 4), title, font=name_font, fill=_c(disp, draw, "gold"))
+    draw.text((inset, y_name), title, font=name_font, fill=_c(disp, draw, "gold"))
     tw = name_font.getlength(title)
     if show_badge:
         bx = inset + tw + 10
-        draw.rounded_rectangle((bx, 7, bx + chip_w, 24), radius=6, outline=dim, width=1)
-        draw.text((bx + chip_w / 2, 15.5), chip, font=chip_font, fill=ink, anchor="mm")
+        draw.rounded_rectangle((bx, band_top + 7, bx + chip_w, band_top + 24), radius=6, outline=dim, width=1)
+        draw.text((bx + chip_w / 2, y_mid), chip, font=chip_font, fill=ink, anchor="mm")
         right_edge = bx + chip_w
     else:
         right_edge = inset + tw
     room = x - right_edge - 12
     if ssid and room >= 56:
-        draw.text((x, 15.5), clip_text(small, ssid, room), font=small, fill=ink, anchor="rm")
-    draw.line((inset, HEADER_H, W - inset, HEADER_H), fill=_c(disp, draw, "frame"))
-    return HEADER_H
+        draw.text((x, y_mid), clip_text(small, ssid, room), font=small, fill=ink, anchor="rm")
+    draw.line((inset, band_top, W - inset, band_top), fill=_c(disp, draw, "frame"))
+    return band_top
+
+
+# Back-compat wrappers (old names). Prefer draw_status_bar / draw_title_bar.
+def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True, H=None):
+    """Deprecated alias: title bar now sits at the BOTTOM. Pass H (canvas height)."""
+    if H is None:
+        H = getattr(image, "height", None) or PORTRAIT[1]
+    return draw_title_bar(disp, image, draw, W, H, subtitle=subtitle, hdr=hdr, show_badge=show_badge)
 
 
 def draw_footer(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, show_tailscale=False):
-    """Bottom chrome: dashboard URL left; 'Dashboard 1/3  5:37 PM' right.
+    """Deprecated alias: status bar now sits at the TOP."""
+    return draw_status_bar(disp, draw, W, H, page, net=net, hdr=hdr,
+                           hide_url=hide_url, show_tailscale=show_tailscale)
 
-    Portrait is two lines (URL + time, then Wi-Fi name + page), since the
-    header has no room for the Wi-Fi name there. `hide_url` drops the left URL
-    when the page body already shows it. `show_tailscale` draws a tiny TS
-    up/down chip on the portrait second line (Dashboard glanceability).
-    """
-    net = net or {}
-    hdr = hdr or {}
-    inset = PP_AVATAR_INSET
-    f = _font(disp, "ArialB.TTF", 13)
-    ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
-    ip = net.get("lan_ip") or ""
-    url = f"{ip}:8000" if ip else "no network"
-    idx = PAGES.index(page) + 1 if page in PAGES else 1
-    pg = f"{PAGE_TITLES.get(page, 'Dashboard')} {idx}/{len(PAGES)}"
-    stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    ts_on = bool(net.get("tailscale_ip"))
-    if W >= H:
-        top = H - FOOTER_H
-        draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
-        y = top + (FOOTER_H) / 2 + 1
-        left_x = inset
-        if show_tailscale:
-            chip = "TS" if ts_on else "TS—"
-            chip_f = _font(disp, "ArialB.TTF", 11)
-            cw = int(chip_f.getlength(chip) + 10)
-            _rrect(draw, (inset, y - 8, inset + cw, y + 8), 5,
-                   fill=_c(disp, draw, "good" if ts_on else "bad"))
-            draw.text((inset + cw / 2, y), chip, font=chip_f,
-                      fill=(0, 0, 0), anchor="mm")
-            left_x = inset + cw + 8
-        if not hide_url:
-            draw.text((left_x, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
-        right = f"{pg}    {stamp}"
-        draw.text((W - inset, y), right, font=f, fill=dim, anchor="rm")
-        return top
-    fh = 40
-    top = H - fh
-    draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
-    y1, y2 = top + 11, top + 29
-    if not hide_url:
-        draw.text((inset, y1), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
-    draw.text((W - inset, y1), stamp, font=f, fill=dim, anchor="rm")
-    left2 = inset
-    if show_tailscale:
-        chip = "TS" if ts_on else "TS—"
-        chip_f = _font(disp, "ArialB.TTF", 11)
-        cw = int(chip_f.getlength(chip) + 10)
-        _rrect(draw, (inset, y2 - 8, inset + cw, y2 + 8), 5,
-               fill=_c(disp, draw, "good" if ts_on else "bad"))
-        draw.text((inset + cw / 2, y2), chip, font=chip_f, fill=(0, 0, 0), anchor="mm")
-        left2 = inset + cw + 8
-    ssid = hdr.get("ssid") or net.get("ssid") or ""
-    draw.text((left2, y2), clip_text(f, ssid, W // 2 - left2), font=f, fill=dim, anchor="lm")
-    draw.text((W - inset, y2), pg, font=f, fill=dim, anchor="rm")
-    return top
 
 
 # ---------------------------------------------------------------- dashboard parts
@@ -1142,10 +1172,10 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
     inset = PP_AVATAR_INSET
     draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
     hdr, net = _hdr(facts_cache), _net(facts_cache)
-    header_h = draw_header(disp, image, draw, W, hdr=hdr, show_badge=False)
-    footer_top = draw_footer(disp, draw, W, H, PAGE_DASHBOARD, net, hdr, show_tailscale=True)
-    body_top = header_h + 7
-    body_bot = footer_top - 7
+    status_bot = draw_status_bar(disp, draw, W, H, PAGE_DASHBOARD, net, hdr, show_tailscale=True)
+    title_top = draw_title_bar(disp, image, draw, W, H, hdr=hdr, show_badge=False)
+    body_top = status_bot + 7
+    body_bot = title_top - 7
     label, tint = describe_status_chip(_status(sd))
     values = _tile_values(sd)
 
@@ -1157,10 +1187,10 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
         col_w = 178
         gap = 4
         art = min(col_w - 4, body_bot - body_top - 64)       # art is square
-        art_top = footer_top - art
+        art_top = title_top - art
         _draw_bubble(disp, draw, (inset, body_top, inset + col_w, art_top - 12), rgb,
                      tail="down", max_lines=3)
-        _draw_avatar(image, sd, (inset, art_top, inset + col_w, footer_top), rgb, align="bottom")
+        _draw_avatar(image, sd, (inset, art_top, inset + col_w, title_top), rgb, align="bottom")
         rx0, rx1 = inset + col_w + 12, W - inset
         chip_h = _chip_height(disp, label, rx1 - rx0)
         idle_w = _draw_chip_left(disp, draw, label, tint, rx0, body_top, rx1 - rx0, rgb)
@@ -1246,13 +1276,13 @@ def render_network(disp, image, draw, W, H, facts=None, hdr=None):
     hdr = hdr or {}
     inset = PP_AVATAR_INSET
     draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
-    header_h = draw_header(disp, image, draw, W, subtitle="NETWORK", hdr=hdr)
-    # Body already shows the URL — hide the duplicate in the footer.
-    footer_top = draw_footer(disp, draw, W, H, PAGE_NETWORK, facts, hdr, hide_url=True)
+    status_bot = draw_status_bar(disp, draw, W, H, PAGE_NETWORK, facts, hdr, hide_url=True)
+    title_top = draw_title_bar(disp, image, draw, W, H, subtitle="NETWORK", hdr=hdr)
     label_f = _font(disp, "Arial.ttf", 13)
     value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
     big_f = _font(disp, "ArialB.TTF", 22 if W < H else 24)
-    y = header_h + 8
+    y = status_bot + 8
+    footer_top = title_top  # body ends above the bottom title bar
     ip = facts.get("lan_ip") or "no address"
     draw.text((inset, y), "Dashboard", font=label_f, fill=_c(disp, draw, "dim"))
     draw.text((inset, y + 15), clip_text(big_f, f"http://{ip}:8000", W - 2 * inset),
@@ -1372,11 +1402,12 @@ def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
     facts = facts or {}
     inset = PP_AVATAR_INSET
     draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
-    header_h = draw_header(disp, image, draw, W, subtitle="SYSTEM", hdr=hdr)
-    footer_top = draw_footer(disp, draw, W, H, PAGE_SYSTEM, net, hdr)
+    status_bot = draw_status_bar(disp, draw, W, H, PAGE_SYSTEM, net, hdr)
+    title_top = draw_title_bar(disp, image, draw, W, H, subtitle="SYSTEM", hdr=hdr)
     label_f = _font(disp, "Arial.ttf", 13)
     value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
-    y = header_h + 10
+    y = status_bot + 10
+    footer_top = title_top  # body ends above the bottom title bar
     temp = facts.get("cpu_temp_c")
     load = facts.get("load") or (0.0, 0.0, 0.0)
     cpus = max(1, int(facts.get("cpus") or 1))

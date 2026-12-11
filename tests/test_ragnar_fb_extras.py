@@ -186,7 +186,7 @@ class HeaderFooter(unittest.TestCase):
         try:
             for hdr in (dict(fx.SAMPLE_HEADER, battery_pct=None), {}, fx.SAMPLE_HEADER):
                 img = Image.new("RGB", (480, 320))
-                fx.draw_header(disp, img, ImageDraw.Draw(img), 480, hdr=hdr)
+                fx.draw_title_bar(disp, img, ImageDraw.Draw(img), 480, 320, hdr=hdr)
         finally:
             fx.draw_battery = real
         self.assertEqual(calls, [82.0])  # only the real reading draws a battery
@@ -206,10 +206,11 @@ class HeaderFooter(unittest.TestCase):
         self.assertNotIn("…", " ".join(lines))
 
     def test_footer_text(self):
+        # Status bar is now at the TOP; return value is its bottom edge.
         disp = fx.StubDisplay(fx.StubShared())
         img = Image.new("RGB", (480, 320))
-        top = fx.draw_footer(disp, ImageDraw.Draw(img), 480, 320, fx.PAGE_NETWORK, fx.SAMPLE_NETWORK, fx.SAMPLE_HEADER)
-        self.assertEqual(top, 320 - fx.FOOTER_H)
+        bot = fx.draw_status_bar(disp, ImageDraw.Draw(img), 480, 320, fx.PAGE_NETWORK, fx.SAMPLE_NETWORK, fx.SAMPLE_HEADER)
+        self.assertEqual(bot, fx.STATUS_H)
 
 
 class AvatarAnchor(unittest.TestCase):
@@ -228,18 +229,19 @@ class AvatarAnchor(unittest.TestCase):
                 if any(img.getpixel((x, y)) == (255, 0, 0) for x in range(x0, x1))]
 
     def test_landscape_stands_on_footer_rule(self):
+        # Avatar stands on the bottom title-bar divider (was the old footer).
         disp = fx.StubDisplay(self._shared())
         img = Image.new("RGB", (480, 320))
         fx.render_dashboard(disp, img, ImageDraw.Draw(img), 480, 320, None)
         rows = self._red_rows(img, 0, 180)
-        self.assertEqual(max(rows), 320 - fx.FOOTER_H - 1)
+        self.assertEqual(max(rows), 320 - fx.TITLE_H - 1)
 
     def test_landscape_column_has_no_dead_band(self):
         disp = fx.StubDisplay(self._shared())
         img = Image.new("RGB", (480, 320))
         fx.render_dashboard(disp, img, ImageDraw.Draw(img), 480, 320, None)
         run = best = 0
-        for y in range(fx.HEADER_H + 1, 320 - fx.FOOTER_H):
+        for y in range(fx.STATUS_H + 1, 320 - fx.TITLE_H):
             empty = all(img.getpixel((x, y)) == (0, 0, 0) for x in range(8, 186))
             run = run + 1 if empty else 0
             best = max(best, run)
@@ -398,6 +400,86 @@ class PortraitFill(unittest.TestCase):
         # Softer bubble than near-white
         self.assertLess(fx.BUBBLE_BG[0], 230)
 
+
+
+
+class ChromeSwap(unittest.TestCase):
+    """Status bar at TOP; Viking title bar at BOTTOM (Arron 2026-12-11)."""
+
+    def _facts(self):
+        class F:
+            def get(self, name):
+                return {
+                    "header": dict(fx.SAMPLE_HEADER, battery_pct=None),
+                    "network": dict(fx.SAMPLE_NETWORK),
+                    "system": dict(fx.SAMPLE_SYSTEM),
+                }[name]
+        return F()
+
+    def _gold_rows(self, img):
+        # Viking title is drawn in COLORS["gold"] / title-ish yellow.
+        gold = fx.COLORS["gold"]
+        return [y for y in range(img.height)
+                if any(img.getpixel((x, y)) == gold for x in range(0, min(200, img.width)))]
+
+    def _cyan_rows(self, img):
+        # URL uses COLORS["b5"] cyan.
+        cyan = fx.COLORS["b5"]
+        return [y for y in range(img.height)
+                if any(img.getpixel((x, y)) == cyan for x in range(0, img.width))]
+
+    def test_status_bar_height_helpers(self):
+        self.assertEqual(fx.status_bar_height(480, 320), fx.STATUS_H)
+        self.assertEqual(fx.status_bar_height(320, 480), fx.STATUS_H_PORTRAIT)
+
+    def test_portrait_dashboard_bars_swapped(self):
+        disp = fx.StubDisplay(fx.StubShared())
+        img = Image.new("RGB", (320, 480), (0, 0, 0))
+        fx.render_dashboard(disp, img, ImageDraw.Draw(img), 320, 480, self._facts())
+        gold = self._gold_rows(img)
+        cyan = self._cyan_rows(img)
+        self.assertTrue(gold, "title gold ink missing")
+        self.assertTrue(cyan, "status URL cyan missing")
+        self.assertGreater(min(gold), 400, "title should be near the bottom")
+        # Body also uses cyan (tile accents); require *some* cyan in the top status band.
+        self.assertTrue(any(y < fx.STATUS_H_PORTRAIT for y in cyan), "status URL should be near the top")
+        self.assertFalse(any(y > 400 for y in cyan), "status URL must not sit in the title band")
+
+    def test_portrait_network_bars_swapped(self):
+        disp = fx.StubDisplay(fx.StubShared())
+        img = Image.new("RGB", (320, 480), (0, 0, 0))
+        fx.render_network(disp, img, ImageDraw.Draw(img), 320, 480,
+                          fx.SAMPLE_NETWORK, dict(fx.SAMPLE_HEADER, battery_pct=None, dbm=-52))
+        gold = self._gold_rows(img)
+        self.assertTrue(gold)
+        self.assertGreater(min(gold), 400)
+        # Network hides duplicate URL in status; page label still in top band via divider+stamp.
+        # Title gold only in bottom TITLE_H band.
+        self.assertTrue(all(y >= 480 - fx.TITLE_H - 2 for y in gold))
+
+    def test_portrait_system_bars_swapped(self):
+        disp = fx.StubDisplay(fx.StubShared())
+        img = Image.new("RGB", (320, 480), (0, 0, 0))
+        fx.render_system(disp, img, ImageDraw.Draw(img), 320, 480,
+                         fx.SAMPLE_SYSTEM, dict(fx.SAMPLE_HEADER, battery_pct=None),
+                         fx.SAMPLE_NETWORK)
+        gold = self._gold_rows(img)
+        cyan = self._cyan_rows(img)
+        self.assertTrue(gold)
+        self.assertTrue(cyan)
+        self.assertGreater(min(gold), 400)
+        self.assertTrue(any(y < fx.STATUS_H_PORTRAIT for y in cyan))
+
+    def test_landscape_bars_swapped(self):
+        disp = fx.StubDisplay(fx.StubShared())
+        img = Image.new("RGB", (480, 320), (0, 0, 0))
+        fx.render_dashboard(disp, img, ImageDraw.Draw(img), 480, 320, self._facts())
+        gold = self._gold_rows(img)
+        cyan = self._cyan_rows(img)
+        self.assertTrue(gold and cyan)
+        self.assertGreater(min(gold), 280)
+        self.assertTrue(any(y < fx.STATUS_H for y in cyan))
+        self.assertTrue(all(y >= 320 - fx.TITLE_H - 2 for y in gold))
 
 
 if __name__ == "__main__":
