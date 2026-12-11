@@ -1,0 +1,1502 @@
+"""Pages, orientation and input for the MPI3501 fb0 dashboard.
+
+Companion to ``ragnar_with_eink_fb.py``. Pure Pillow + stdlib, with no Ragnar
+imports, so the screens can be rendered on a Mac by
+``scripts/ragnar_dash_preview.py`` and checked by unit tests.
+
+What lives here:
+
+* ``orientation_from_config`` / ``canvas_size`` / ``fb_transposes``:
+  portrait or landscape from Ragnar's own ``screen_reversed`` setting
+  (Config -> Display -> Flip Display Output, the one PhotoPainter uses).
+  0 = landscape 480x320 (default), 180 = landscape upside down,
+  90 / 270 = portrait 320x480 (whichever puts the text upright).
+* ``render_dashboard`` / ``render_network`` / ``render_system`` and
+  ``render_page``: the three pages, each with a landscape and a portrait
+  layout.
+* ``PageCycler``: which page is showing, with auto-return to the Dashboard.
+* ``FactsCache``: Network/System facts gathered off the render thread.
+* ``TouchTapListener`` / ``GpioKeyListener`` / trigger file: page-next inputs.
+* ``render_stopped_frame``: the clean last frame drawn on shutdown.
+
+The renderers take ``disp``: the live ``display.Display`` on the Pi, or
+``StubDisplay`` in the preview/tests. Only a handful of its helpers are used
+and every one has a fallback here.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import threading
+import time
+from datetime import datetime
+
+# The Pi runs on UTC (its system tz is Etc/UTC and we can't change it without
+# sudo), but the user is in America/Chicago. Format wall-clock stamps in that
+# zone via the tz database so CST/CDT is handled automatically. Fall back to
+# the system local time if zoneinfo/tzdata is unavailable.
+_DISPLAY_TZ_NAME = "America/Chicago"
+try:
+    from zoneinfo import ZoneInfo
+    _DISPLAY_TZ = ZoneInfo(_DISPLAY_TZ_NAME)
+except Exception:
+    _DISPLAY_TZ = None
+
+
+def _local_now():
+    """Current time in the user's display zone (America/Chicago)."""
+    return datetime.now(_DISPLAY_TZ) if _DISPLAY_TZ is not None else datetime.now()
+
+from PIL import Image, ImageDraw, ImageFont
+
+LANDSCAPE = (480, 320)
+PORTRAIT = (320, 480)
+
+PAGE_DASHBOARD = "dashboard"
+PAGE_NETWORK = "network"
+PAGE_SYSTEM = "system"
+PAGES = (PAGE_DASHBOARD, PAGE_NETWORK, PAGE_SYSTEM)
+PAGE_TITLES = {PAGE_DASHBOARD: "Dashboard", PAGE_NETWORK: "Network", PAGE_SYSTEM: "System"}
+
+# Same palette as upstream display._WD_COLORS (used when disp has no _wd_c).
+COLORS = {
+    "bg": (0, 0, 0),
+    "ink": (236, 236, 228),
+    "dim": (140, 146, 156),
+    "frame": (70, 78, 90),
+    "grid": (70, 78, 90),
+    "title": (255, 200, 90),
+    "b24": (255, 176, 60),
+    "b5": (60, 210, 255),
+    "b6": (205, 135, 255),
+    "wifi": (90, 235, 130),
+    "ble": (95, 160, 255),
+    "good": (90, 235, 130),
+    "warn": (255, 190, 70),
+    "bad": (255, 95, 85),
+    "teal": (80, 220, 200),
+    "pink": (255, 125, 175),
+    "gold": (255, 200, 90),
+}
+BUBBLE_BG = (236, 236, 228)
+BUBBLE_INK = (20, 20, 24)
+
+# Dashboard geometry (landscape values match the 2026-12-06 look exactly).
+PP_AVATAR_INSET = 10
+PP_AVATAR_COL_W = 148
+
+# Config keys (all optional; defaults keep the old behaviour plus the pages).
+CFG_PAGE_TIMEOUT = "fb_page_timeout_s"      # seconds before Network/System return to Dashboard; 0 = stay
+CFG_PAGE_GPIO = "fb_page_key_gpio"          # BCM pin for a "next page" button to GND; -1 = off
+CFG_PAGE_TOUCH = "fb_page_touch"            # tap the touchscreen = next page
+DEFAULT_PAGE_TIMEOUT = 60
+DEFAULT_PAGE_GPIO = 13                      # KEY3 "next page" in Ragnar's 4-key layout; 5 = swap, 6 = flip
+TRIGGER_FILE = "/tmp/ragnar-fb-next-page"   # `touch` it = next page (no hardware needed)
+
+# (shared_data field, label, icon, colour key). All five of row 2 are real
+# Ragnar counters: zombiesnbr, networkkbnbr (known hosts), datanbr (loot files
+# stolen), coinnbr (gamification points), levelnbr.
+TILES = (
+    ("targetnbr", "Hosts", "hosts", "b5"),
+    ("portnbr", "Ports", "ports", "ble"),
+    ("vulnnbr", "Vulns", "vulns", "bad"),
+    ("crednbr", "Creds", "creds", "good"),
+    ("zombiesnbr", "Zombies", "zombies", "b6"),
+    ("networkkbnbr", "Known", "known", "teal"),
+    ("datanbr", "Loot", "loot", "b24"),
+    ("attacksnbr", "Attacks", "attacks", "pink"),
+    ("coinnbr", "Coins", "coins", "gold"),
+    ("levelnbr", "Level", "level", "ink"),
+)
+HEADER_H = 32
+FOOTER_H = 24
+
+
+# ---------------------------------------------------------------- orientation
+
+def normalize_rotation(value) -> int:
+    """Same rules as shared.normalize_rotation: bool True->180, else 0/90/180/270."""
+    if isinstance(value, bool):
+        return 180 if value else 0
+    try:
+        angle = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return angle if angle in (0, 90, 180, 270) else 0
+
+
+def orientation_from_config(cfg) -> int:
+    return normalize_rotation((cfg or {}).get("screen_reversed", 0))
+
+
+def canvas_size(rotation: int):
+    return PORTRAIT if normalize_rotation(rotation) in (90, 270) else LANDSCAPE
+
+
+def fb_transposes(img_size, fb_size, rotation: int):
+    """PIL transposes that put a canvas upright on the framebuffer.
+
+    Landscape fb (480x320): 0 -> as is, 180 -> turned over, 90/270 portrait
+    canvas -> rotated a quarter turn one way or the other. Works for a
+    natively portrait fb too.
+    """
+    rot = normalize_rotation(rotation)
+    T = Image.Transpose
+    if tuple(img_size) == tuple(fb_size):
+        return [T.ROTATE_180] if rot == 180 else []
+    if tuple(img_size) == (fb_size[1], fb_size[0]):
+        return [T.ROTATE_270] if rot == 270 else [T.ROTATE_90]
+    return None  # caller scales
+
+
+def apply_transposes(image, ops):
+    for op in ops or []:
+        image = image.transpose(op)
+    return image
+
+
+# ---------------------------------------------------------------- page state
+
+class PageCycler:
+    """Current page + auto-return. Thread-safe; `seq` bumps on every change."""
+
+    def __init__(self, pages=PAGES, timeout_s=DEFAULT_PAGE_TIMEOUT, clock=time.monotonic):
+        self.pages = tuple(pages)
+        self.timeout_s = float(timeout_s or 0)
+        self._clock = clock
+        self._idx = 0
+        self._changed_at = clock()
+        self._last_press = 0.0
+        self._lock = threading.Lock()
+        self.seq = 0
+
+    def next(self, debounce_s=0.35) -> str:
+        with self._lock:
+            now = self._clock()
+            if now - self._last_press < debounce_s:
+                return self.pages[self._idx]
+            self._last_press = now
+            self._idx = (self._idx + 1) % len(self.pages)
+            self._changed_at = now
+            self.seq += 1
+            return self.pages[self._idx]
+
+    def current(self) -> str:
+        with self._lock:
+            if (
+                self._idx
+                and self.timeout_s > 0
+                and self._clock() - self._changed_at >= self.timeout_s
+            ):
+                self._idx = 0
+                self._changed_at = self._clock()
+                self.seq += 1
+            return self.pages[self._idx]
+
+
+# ---------------------------------------------------------------- facts
+
+def _run(cmd, timeout=1.5) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _read(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def _default_gateway():
+    for line in _read("/proc/net/route").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] == "00000000":
+            try:
+                gw = int(parts[2], 16)
+                return socket.inet_ntoa(struct.pack("<I", gw)), parts[0]
+            except (ValueError, OSError):
+                continue
+    return None, None
+
+
+def network_facts():
+    ifaces = []
+    for line in _run(["ip", "-o", "-4", "addr", "show"]).splitlines():
+        m = re.match(r"\d+:\s+(\S+)\s+inet\s+([\d.]+)/(\d+)", line)
+        if m and m.group(1) != "lo":
+            ifaces.append({"name": m.group(1), "ip": m.group(2), "prefix": int(m.group(3))})
+    states = {}
+    for line in _run(["ip", "-o", "link", "show"]).splitlines():
+        m = re.match(r"\d+:\s+([^:@]+)[^<]*<([^>]*)>.*?state\s+(\S+)", line)
+        if m and m.group(1) != "lo":
+            states[m.group(1)] = "UP" if "UP" in m.group(2).split(",") and m.group(3) != "DOWN" else m.group(3)
+    seen = {i["name"] for i in ifaces}
+    for name, st in states.items():
+        if name not in seen and not name.startswith(("veth", "docker", "br-")):
+            ifaces.append({"name": name, "ip": "", "prefix": 0})
+    for i in ifaces:
+        i["state"] = states.get(i["name"], "UP" if i["ip"] else "?")
+    gw, gw_dev = _default_gateway()
+    lan_ip = ""
+    for i in ifaces:
+        if i["name"] == gw_dev and i["ip"]:
+            lan_ip = i["ip"]
+    if not lan_ip:
+        for i in ifaces:
+            if i["ip"] and not i["name"].startswith("tailscale"):
+                lan_ip = i["ip"]
+                break
+    ts_ip = (_run(["tailscale", "ip", "-4"]).strip().splitlines() or [""])[0]
+    if not ts_ip:
+        for i in ifaces:
+            if i["name"].startswith("tailscale"):
+                ts_ip = i["ip"]
+    ssid = _run(["iwgetid", "-r"]).strip()
+    return {
+        "hostname": socket.gethostname(),
+        "ssid": ssid,
+        "lan_ip": lan_ip,
+        "gateway": gw or "",
+        "tailscale_ip": ts_ip,
+        "interfaces": ifaces,
+    }
+
+
+def ragnar_version(repo_dir):
+    head = _read(os.path.join(repo_dir, ".git", "HEAD")).strip()
+    sha = head
+    if head.startswith("ref:"):
+        ref = head.split(None, 1)[1]
+        sha = _read(os.path.join(repo_dir, ".git", ref)).strip()
+        if not sha:
+            for line in _read(os.path.join(repo_dir, ".git", "packed-refs")).splitlines():
+                if line.endswith(" " + ref):
+                    sha = line.split()[0]
+    return sha[:7] if sha else "?"
+
+
+def system_facts(repo_dir="/home/ragnar/Ragnar"):
+    facts = {}
+    try:
+        facts["cpu_temp_c"] = int(_read("/sys/class/thermal/thermal_zone0/temp", "0").strip() or 0) / 1000.0
+    except ValueError:
+        facts["cpu_temp_c"] = None
+    try:
+        facts["load"] = os.getloadavg()
+    except OSError:
+        facts["load"] = (0.0, 0.0, 0.0)
+    facts["cpus"] = os.cpu_count() or 1
+    mem = {}
+    for line in _read("/proc/meminfo").splitlines():
+        k, _, v = line.partition(":")
+        try:
+            mem[k] = int(v.split()[0]) * 1024
+        except (ValueError, IndexError):
+            pass
+    total = mem.get("MemTotal", 0)
+    avail = mem.get("MemAvailable", 0)
+    facts["mem_used"] = max(0, total - avail)
+    facts["mem_total"] = total
+    try:
+        du = shutil.disk_usage("/")
+        facts["disk_used"], facts["disk_total"] = du.used, du.total
+    except OSError:
+        facts["disk_used"] = facts["disk_total"] = 0
+    try:
+        facts["uptime_s"] = float(_read("/proc/uptime", "0").split()[0])
+    except (ValueError, IndexError):
+        facts["uptime_s"] = 0.0
+    facts["version"] = ragnar_version(repo_dir)
+    return facts
+
+
+def wifi_status():
+    """(ssid, dBm) from the live link: /proc/net/wireless for RSSI, iwgetid for the name."""
+    dbm = None
+    for line in _read("/proc/net/wireless").splitlines()[2:]:
+        parts = line.replace(":", " ").split()
+        if len(parts) >= 4:
+            try:
+                dbm = int(float(parts[3].rstrip(".")))
+            except ValueError:
+                continue
+            if dbm > 0:          # some drivers report 0..70 quality here, not dBm
+                dbm = None
+            break
+    if dbm is None:
+        m = re.search(r"signal:\s*(-?\d+)", _run(["iw", "dev", "wlan0", "link"]))
+        if m:
+            dbm = int(m.group(1))
+    ssid = _run(["iwgetid", "-r"]).strip()
+    return ssid, dbm
+
+
+def pisugar_battery(host="127.0.0.1", port=8423, timeout=0.6):
+    """(percent, charging) from the PiSugar server, or None when there isn't one."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sk:
+            sk.settimeout(timeout)
+
+            def ask(cmd):
+                sk.sendall((cmd + "\n").encode())
+                return sk.recv(256).decode("utf-8", "replace").strip()
+
+            m = re.search(r"battery:\s*([\d.]+)", ask("get battery"))
+            if not m:
+                return None
+            charging = None
+            m2 = re.search(r"battery_(?:power_plugged|charging):\s*(true|false)", ask("get battery_power_plugged"), re.I)
+            if m2:
+                charging = m2.group(1).lower() == "true"
+            return max(0.0, min(100.0, float(m.group(1)))), charging
+    except (OSError, ValueError):
+        return None
+
+
+def sysfs_battery(root="/sys/class/power_supply"):
+    try:
+        for name in sorted(os.listdir(root)):
+            base = os.path.join(root, name)
+            if _read(os.path.join(base, "type")).strip() != "Battery":
+                continue
+            cap = _read(os.path.join(base, "capacity")).strip()
+            if cap.isdigit():
+                status = _read(os.path.join(base, "status")).strip().lower()
+                return float(cap), (status == "charging") if status else None
+    except OSError:
+        pass
+    return None
+
+
+def battery_status():
+    """Real battery only: PiSugar server, else a kernel battery; None if neither."""
+    return pisugar_battery() or sysfs_battery()
+
+
+def header_facts():
+    ssid, dbm = wifi_status()
+    bat = battery_status()
+    return {
+        "ssid": ssid,
+        "dbm": dbm,
+        "battery_pct": None if bat is None else bat[0],
+        "charging": None if bat is None else bat[1],
+    }
+
+
+def wifi_level(dbm):
+    """0-4 bars from RSSI in dBm; None when unknown."""
+    if dbm is None:
+        return None
+    for lvl, floor in ((4, -55), (3, -65), (2, -72), (1, -82)):
+        if dbm >= floor:
+            return lvl
+    return 0
+
+
+class FactsCache:
+    """Last-known facts per name; stale entries refresh on a background thread."""
+
+    def __init__(self, fetchers=None, ttl=None):
+        self.fetchers = fetchers or {"network": network_facts, "system": system_facts,
+                                     "header": header_facts}
+        self.ttl = ttl or {"network": 10.0, "system": 5.0, "header": 5.0}
+        self._data = {}
+        self._busy = set()
+        self._lock = threading.Lock()
+
+    def get(self, name):
+        with self._lock:
+            entry = self._data.get(name)
+            stale = entry is None or time.monotonic() - entry[0] > self.ttl.get(name, 10.0)
+            if stale and name not in self._busy:
+                self._busy.add(name)
+                threading.Thread(target=self._refresh, args=(name,), daemon=True).start()
+        if entry is None:
+            # First call: wait briefly so the first frame is not empty.
+            for _ in range(20):
+                time.sleep(0.05)
+                with self._lock:
+                    entry = self._data.get(name)
+                if entry:
+                    break
+        return entry[1] if entry else {}
+
+    def _refresh(self, name):
+        try:
+            value = self.fetchers[name]()
+        except Exception:
+            value = {}
+        with self._lock:
+            self._data[name] = (time.monotonic(), value)
+            self._busy.discard(name)
+
+
+# ---------------------------------------------------------------- formatting
+
+def short_stat(val) -> str:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return str(val or "0")
+    if n < 1000:
+        return str(n)
+    if n < 10000:
+        return f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k"
+    if n < 1000000:
+        return f"{n // 1000}k"
+    return f"{n // 1000000}M"
+
+
+def fmt_bytes(n) -> str:
+    n = float(n or 0)
+    for unit in ("B", "K", "M", "G", "T"):
+        if n < 1024 or unit == "T":
+            return f"{n:.0f}{unit}" if unit in ("B", "K") else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}T"
+
+
+def fmt_duration(seconds) -> str:
+    s = int(seconds or 0)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, _ = divmod(s, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    return f"{m}m"
+
+
+def describe_status_chip(raw):
+    """Map ragnarorch_status -> (label, colour key) like PhotoPainter."""
+    s = str(raw or "IDLE").strip() or "IDLE"
+    if s.upper() == "IDLE":
+        return "Idle", "good"
+    fixed = {
+        "Scanning": ("Scanning", "b5"),
+        "SCANNING": ("Scanning", "b5"),
+        "Learning": ("Learning", "b5"),
+        "Attacking": ("Attacking", "bad"),
+        "ALERT": ("Alert", "bad"),
+    }
+    if s in fixed:
+        return fixed[s]
+    m = re.match(r"^(SSH|SMB|FTP|RDP|SQL|Telnet)Bruteforce$", s)
+    if m:
+        return f"Brute-forcing {m.group(1)}", "bad"
+    m = re.match(r"^Steal(Files|Data)(\w+)$", s)
+    if m:
+        return f"Looting {m.group(1).lower()}", "warn"
+    label = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", s)
+    if len(label) > 22:
+        label = label[:21] + "…"
+    return label, "title"
+
+
+def clip_text(font, text, max_w) -> str:
+    text = str(text or "")
+    if not text:
+        return ""
+    try:
+        if font.getlength(text) <= max_w:
+            return text
+    except Exception:
+        return text[: max(1, int(max_w // 8))]
+    ell = "…"
+    while text and font.getlength(text + ell) > max_w:
+        text = text[:-1]
+    return (text + ell) if text else ""
+
+
+# ---------------------------------------------------------------- disp helpers
+
+def _c(disp, draw, key):
+    fn = getattr(disp, "_wd_c", None)
+    if fn is not None:
+        try:
+            return fn(draw, key)
+        except Exception:
+            pass
+    return COLORS.get(key, COLORS["ink"])
+
+
+def _font(disp, name, size, fallback="Arial.ttf"):
+    fn = getattr(disp, "_font_at", None)
+    f = None
+    if fn is not None:
+        try:
+            f = fn(name, size) or (fn(fallback, size) if fallback else None)
+        except Exception:
+            f = None
+    if f is None:
+        try:
+            f = ImageFont.load_default(size)
+        except TypeError:
+            f = ImageFont.load_default()
+    return f
+
+
+def _rrect(draw, box, radius, **kw):
+    try:
+        draw.rounded_rectangle(box, radius=radius, **kw)
+    except Exception:
+        kw.pop("width", None)
+        draw.rectangle(box, **kw)
+
+
+def _title(disp):
+    fn = getattr(disp, "_unit_display_title", None)
+    try:
+        return fn() if fn else "RAGNAR"
+    except Exception:
+        return "RAGNAR"
+
+
+def _ip_octet(disp):
+    octet = None
+    fn = getattr(disp, "get_wifi_ip_last_octet", None)
+    if fn is not None:
+        try:
+            octet = fn()
+        except Exception:
+            octet = None
+    if not octet:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(0.2)
+            s.connect(("8.8.8.8", 80))
+            parts = s.getsockname()[0].split(".")
+            s.close()
+            if len(parts) == 4:
+                octet = f".{parts[3]}"
+        except Exception:
+            octet = None
+    return octet
+
+
+def _wave_count(disp, sd):
+    try:
+        q = getattr(sd, "wifi_signal_quality", None)
+        if q is None:
+            dbm = getattr(sd, "wifi_signal_dbm", None)
+            fn = getattr(disp, "_dbm_to_quality", None)
+            q = fn(dbm) if fn else (None if dbm is None else max(0, min(100, int((dbm + 90) * 100 / 60))))
+        fn = getattr(disp, "get_wifi_wave_count", None)
+        if fn is not None:
+            return max(1, min(3, fn(q)))
+        if q is None:
+            return 3
+        return max(1, min(3, sum(1 for t in (8, 28, 52, 70) if q >= t)))
+    except Exception:
+        return 3
+
+
+def _paste_ink(disp, image, art, pos, color):
+    fn = getattr(disp, "_paste_ink", None)
+    if fn is not None:
+        return fn(image, art, pos, color)
+    if image.mode == "RGB" and color != 0:
+        from PIL import ImageOps
+        image.paste(color, pos, mask=ImageOps.invert(art.convert("L")))
+    else:
+        image.paste(art, pos)
+
+
+# ---------------------------------------------------------------- shared chrome
+
+def draw_wifi_bars(draw, x, y_bottom, level, on, off):
+    """Four rising bars; `level` of them lit. Returns the width used."""
+    for i in range(4):
+        bh = 4 + i * 3
+        bx = x + i * 5
+        draw.rectangle((bx, y_bottom - bh, bx + 3, y_bottom), fill=on if (level or 0) > i else off)
+    return 19
+
+
+def draw_battery(draw, x, y, pct, charging, on, frame, text, font):
+    """Battery icon + percentage, left edge at x. Returns the width used."""
+    bw, bh = 24, 11
+    draw.rounded_rectangle((x, y, x + bw, y + bh), radius=2, outline=text, width=1)
+    draw.rectangle((x + bw + 1, y + 3, x + bw + 2, y + bh - 3), fill=text)
+    fill_w = int(round((bw - 4) * max(0.0, min(100.0, pct)) / 100.0))
+    if fill_w > 0:
+        draw.rectangle((x + 2, y + 2, x + 2 + fill_w, y + bh - 2), fill=on)
+    label = f"{int(round(pct))}%"
+    draw.text((x + bw + 6, y + bh / 2), label, font=font, fill=text, anchor="lm")
+    return bw + 6 + int(font.getlength(label))
+
+
+def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True):
+    """Top chrome: gold name, outlined AUTO/MANUAL badge, then (right) Wi-Fi
+    name + signal bars and battery. Battery only when a real one is read."""
+    sd = disp.shared_data
+    hdr = hdr or {}
+    inset = PP_AVATAR_INSET
+    name_font = _font(disp, "Viking.TTF", 20, fallback="Arial.ttf")
+    small = _font(disp, "ArialB.TTF", 13)
+    chip_font = _font(disp, "ArialB.TTF", 12)
+    title = _title(disp)
+    chip = subtitle or ("MANUAL" if getattr(sd, "manual_mode", False) else "AUTO")
+    chip_w = chip_font.getlength(chip) + 14
+    ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
+
+    # Right-hand block, built right to left.
+    x = W - inset
+    bat = hdr.get("battery_pct")
+    if bat is not None:
+        used = int(small.getlength(f"{int(round(bat))}%")) + 30
+        x -= used
+        col = "good" if (hdr.get("charging") or bat > 30) else ("warn" if bat > 15 else "bad")
+        draw_battery(draw, x, 11, bat, hdr.get("charging"), _c(disp, draw, col), _c(disp, draw, "frame"), ink, small)
+        x -= 12
+    lvl = wifi_level(hdr.get("dbm")) if hdr.get("dbm") is not None else None
+    ssid = hdr.get("ssid") or ""
+    if lvl is None and ssid:
+        lvl = 2
+    if lvl is not None or ssid:
+        x -= 19
+        draw_wifi_bars(draw, x, 22, lvl or 0, _c(disp, draw, "good"), _c(disp, draw, "frame"))
+        x -= 6
+    # Prefer the unit's full Viking name whenever the row has room for it. The
+    # mode badge has moved to the body on the dashboard; on Network/System the
+    # page chip stays only when the full name still fits beside it. If dropping
+    # that chip is what lets the full name fit, drop it (the footer already
+    # names the page) rather than fall back to the 'FIRSTNAME I' abbreviation.
+    cfg = getattr(sd, "config", None) or {}
+    full = " ".join(str(cfg.get("mesh_viking_name") or "").split()).upper()
+    want_full = bool(cfg.get("mesh_enabled") and full)
+    max_with_chip = x - inset - (chip_w + 14 + 8)
+    max_no_chip = x - inset - 8
+    if show_badge and want_full \
+            and name_font.getlength(full) > max(60, max_with_chip) \
+            and name_font.getlength(full) <= max(60, max_no_chip):
+        show_badge = False
+    left_max = max_with_chip if show_badge else max_no_chip
+    if want_full and name_font.getlength(full) <= max(60, left_max):
+        title = full
+    if name_font.getlength(title) > max(60, left_max):
+        for sz in range(19, 11, -1):
+            name_font = _font(disp, "Viking.TTF", sz)
+            if name_font.getlength(title) <= max(60, left_max):
+                break
+    draw.text((inset, 4), title, font=name_font, fill=_c(disp, draw, "gold"))
+    tw = name_font.getlength(title)
+    if show_badge:
+        bx = inset + tw + 10
+        draw.rounded_rectangle((bx, 7, bx + chip_w, 24), radius=6, outline=dim, width=1)
+        draw.text((bx + chip_w / 2, 15.5), chip, font=chip_font, fill=ink, anchor="mm")
+        right_edge = bx + chip_w
+    else:
+        right_edge = inset + tw
+    room = x - right_edge - 12
+    if ssid and room >= 56:
+        draw.text((x, 15.5), clip_text(small, ssid, room), font=small, fill=ink, anchor="rm")
+    draw.line((inset, HEADER_H, W - inset, HEADER_H), fill=_c(disp, draw, "frame"))
+    return HEADER_H
+
+
+def draw_footer(disp, draw, W, H, page, net=None, hdr=None):
+    """Bottom chrome: dashboard URL left; 'Dashboard 1/3  5:37 PM' right.
+
+    Portrait is two lines (URL + time, then Wi-Fi name + page), since the
+    header has no room for the Wi-Fi name there."""
+    net = net or {}
+    hdr = hdr or {}
+    inset = PP_AVATAR_INSET
+    f = _font(disp, "ArialB.TTF", 13)
+    ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
+    ip = net.get("lan_ip") or ""
+    url = f"{ip}:8000" if ip else "no network"
+    idx = PAGES.index(page) + 1 if page in PAGES else 1
+    pg = f"{PAGE_TITLES.get(page, 'Dashboard')} {idx}/{len(PAGES)}"
+    stamp = _local_now().strftime("%I:%M %p").lstrip("0")
+    if W >= H:
+        top = H - FOOTER_H
+        draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
+        y = top + (FOOTER_H) / 2 + 1
+        draw.text((inset, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+        right = f"{pg}    {stamp}"
+        draw.text((W - inset, y), right, font=f, fill=dim, anchor="rm")
+        return top
+    fh = 40
+    top = H - fh
+    draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
+    y1, y2 = top + 11, top + 29
+    draw.text((inset, y1), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+    draw.text((W - inset, y1), stamp, font=f, fill=dim, anchor="rm")
+    ssid = hdr.get("ssid") or net.get("ssid") or ""
+    draw.text((inset, y2), clip_text(f, ssid, W // 2 - inset), font=f, fill=dim, anchor="lm")
+    draw.text((W - inset, y2), pg, font=f, fill=dim, anchor="rm")
+    return top
+
+
+# ---------------------------------------------------------------- dashboard parts
+
+def _status(sd):
+    try:
+        sd.update_ragnarstatus()
+    except Exception:
+        pass
+    return (getattr(sd, "ragnarorch_status", None) or getattr(sd, "ragnarstatustext", None) or "IDLE")
+
+
+def _trim_sprite(sprite):
+    """Crop transparent margins so the art's real edges are the image edges.
+    The colour frames are cut off flat at the bottom (chest/laptop); trimming
+    lets that cut sit exactly on a rule instead of floating mid-panel."""
+    try:
+        if sprite.mode == "RGBA":
+            bb = sprite.getchannel("A").point(lambda v: 255 if v > 24 else 0).getbbox()
+        else:
+            bb = sprite.getbbox()
+        if bb and bb != (0, 0, sprite.width, sprite.height):
+            return sprite.crop(bb)
+    except Exception:
+        pass
+    return sprite
+
+
+def _draw_avatar(image, sd, box, rgb, align="center"):
+    """Paste the character into box. align="bottom" trims the art and puts
+    its bottom edge on the box's bottom (y1 is the rule it stands on, kept
+    visible), scaled as large as fits."""
+    x0, y0, x1, y1 = box
+    sprite = None
+    vk = getattr(sd, "imagegen", None)
+    if rgb and vk is not None:
+        try:
+            sprite = sd.color_sprite(vk)
+        except Exception:
+            sprite = None
+    if sprite is None and vk is not None:
+        sprite = vk
+    if sprite is None:
+        return
+    try:
+        if align == "bottom":
+            sprite = _trim_sprite(sprite)
+        max_w, max_h = (x1 - x0) - 4, (y1 - y0)
+        ratio = min(max_w / float(max(sprite.width, 1)), max_h / float(max(sprite.height, 1)))
+        if ratio < 1.0 or ratio > 1.05:
+            sprite = sprite.resize(
+                (max(1, int(sprite.width * ratio)), max(1, int(sprite.height * ratio))),
+                Image.LANCZOS if sprite.mode in ("RGB", "RGBA") else Image.NEAREST,
+            )
+        sx = x0 + ((x1 - x0) - sprite.width) // 2
+        if align == "bottom":
+            sy = y1 - sprite.height
+        else:
+            sy = y0 + max(0, (max_h - sprite.height) // 2)
+        if sprite.mode == "RGBA":
+            image.paste(sprite, (sx, sy), sprite)
+        else:
+            image.paste(sprite, (sx, sy))
+        return sy
+    except Exception:
+        return None
+
+
+def _draw_chip(disp, draw, label, tint, cx_mid, bottom, max_w, rgb):
+    chip_f = _font(disp, "ArialB.TTF", 13)
+    for sz in range(13, 9, -1):
+        chip_f = _font(disp, "ArialB.TTF", sz)
+        if chip_f.getlength(label) <= max_w - 16:
+            break
+    chip_h = chip_f.size + 10
+    cw = min(max_w - 4, int(chip_f.getlength(label) + 16))
+    cx0 = int(cx_mid - cw / 2)
+    cy0 = bottom - chip_h
+    _rrect(draw, (cx0, cy0, cx0 + cw, bottom - 2), 8, fill=_c(disp, draw, tint))
+    ink = (0, 0, 0) if tint in ("title", "warn", "good", "b5") else _c(disp, draw, "ink")
+    if not rgb:
+        ink = 0
+    draw.text((cx0 + (cw - chip_f.getlength(label)) / 2, cy0 + 3), label, font=chip_f, fill=ink)
+    return chip_h
+
+
+def _draw_chip_left(disp, draw, label, tint, x0, top, max_w, rgb):
+    """Status chip left-aligned at (x0, top), e.g. as a column heading."""
+    h = _chip_height(disp, label, max_w)
+    chip_f = _font(disp, "ArialB.TTF", h - 10)
+    cw = min(max_w - 4, int(chip_f.getlength(label) + 16))
+    _draw_chip(disp, draw, label, tint, x0 + cw / 2, top + h, cw + 16, rgb)
+    return cw
+
+
+def _chip_height(disp, label, max_w):
+    chip_f = _font(disp, "ArialB.TTF", 13)
+    for sz in range(13, 9, -1):
+        chip_f = _font(disp, "ArialB.TTF", sz)
+        if chip_f.getlength(label) <= max_w - 16:
+            break
+    return chip_f.size + 10
+
+
+# Uniform stat cards (2026-12-07 redesign): one dark card style, thin neutral
+# border, no colour strip and no whole-card fills. Colour lives only in the
+# icon and the number. Icons are drawn here as vectors with one stroke weight
+# so all of them match (the stock .bmp icons were five different styles).
+CARD_FILL = (20, 22, 27)
+CARD_BORDER = (58, 64, 76)
+CARD_LABEL = (178, 184, 194)
+CARD_ZERO = (110, 116, 126)
+CARD_PAD = 6
+CARD_RADIUS = 8
+
+
+def draw_icon(image, name, cx, cy, size, color, stroke=None):
+    """Line icon centred on (cx, cy), `size` px square, anti-aliased.
+
+    hosts monitor, ports network jack, vulns warning triangle, creds key,
+    zombies skull, known stacked records, loot chest, attacks lightning bolt,
+    coins coin, level star.
+    """
+    ss = 4
+    S = size * ss
+    sw = max(1, int(round((stroke or max(1.5, size / 9.5)) * ss)))
+    mask = Image.new("L", (S, S), 0)
+    d = ImageDraw.Draw(mask)
+    m = sw // 2 + 1
+    P = lambda fx_, fy_: (int(S * fx_), int(S * fy_))
+    if name == "hosts":
+        d.rounded_rectangle((m, int(S * 0.10), S - m, int(S * 0.68)), radius=int(S * 0.08), outline=255, width=sw)
+        d.line((S // 2, int(S * 0.68), S // 2, int(S * 0.86)), fill=255, width=sw)
+        d.line((int(S * 0.28), int(S * 0.88), int(S * 0.72), int(S * 0.88)), fill=255, width=sw)
+    elif name == "ports":
+        x0, y0, x1, y1 = m, int(S * 0.16), S - m, int(S * 0.84)
+        d.rounded_rectangle((x0, y0, x1, y1), radius=int(S * 0.08), outline=255, width=sw)
+        d.rectangle((int(S * 0.36), y1 - int(S * 0.18), int(S * 0.64), y1), outline=255, width=sw)
+        for fx_ in (0.32, 0.5, 0.68):
+            x = int(S * fx_)
+            d.line((x, y0 + int(S * 0.14), x, y0 + int(S * 0.34)), fill=255, width=sw)
+    elif name == "vulns":
+        pts = [(S // 2, m + int(S * 0.04)), (S - m, S - m - int(S * 0.06)), (m, S - m - int(S * 0.06))]
+        d.line(pts + [pts[0]], fill=255, width=sw, joint="curve")
+        d.line((S // 2, int(S * 0.38), S // 2, int(S * 0.62)), fill=255, width=sw)
+        r = max(sw // 2 + 1, int(S * 0.045))
+        d.ellipse((S // 2 - r, int(S * 0.74) - r, S // 2 + r, int(S * 0.74) + r), fill=255)
+    elif name == "creds":
+        r = int(S * 0.27)
+        cxk, cyk = m + r, int(S * 0.42)
+        d.ellipse((cxk - r, cyk - r, cxk + r, cyk + r), outline=255, width=sw)
+        d.line((cxk + r, cyk, S - m, cyk), fill=255, width=sw)
+        d.line((int(S * 0.72), cyk, int(S * 0.72), cyk + int(S * 0.30)), fill=255, width=sw)
+        d.line((S - m - sw // 2, cyk, S - m - sw // 2, cyk + int(S * 0.22)), fill=255, width=sw)
+    elif name == "attacks":
+        pts = [(0.58, 0.06), (0.22, 0.56), (0.48, 0.56), (0.40, 0.94), (0.78, 0.42), (0.52, 0.42), (0.58, 0.06)]
+        d.line([P(x, y) for x, y in pts], fill=255, width=sw, joint="curve")
+    elif name == "zombies":
+        d.ellipse((m, m, S - m, int(S * 0.72)), outline=255, width=sw)
+        d.rectangle((int(S * 0.28), int(S * 0.64), int(S * 0.72), S - m), outline=255, width=sw)
+        for ex in (0.35, 0.65):
+            r = max(sw // 2 + 1, int(S * 0.075))
+            d.ellipse((int(S * ex) - r, int(S * 0.40) - r, int(S * ex) + r, int(S * 0.40) + r), fill=255)
+    elif name == "known":
+        for y in (0.22, 0.50, 0.78):
+            r = max(sw // 2 + 1, int(S * 0.055))
+            d.ellipse((int(S * 0.13) - r, int(S * y) - r, int(S * 0.13) + r, int(S * y) + r), fill=255)
+            d.line((int(S * 0.36), int(S * y), S - m, int(S * y)), fill=255, width=sw)
+    elif name == "loot":
+        d.rounded_rectangle((m, int(S * 0.22), S - m, int(S * 0.84)), radius=int(S * 0.10), outline=255, width=sw)
+        d.line((m, int(S * 0.46), S - m, int(S * 0.46)), fill=255, width=sw)
+        d.rectangle((int(S * 0.42), int(S * 0.38), int(S * 0.58), int(S * 0.58)), fill=255)
+    elif name == "coins":
+        d.ellipse((m, m, S - m, S - m), outline=255, width=sw)
+        r = int(S * 0.20)
+        d.ellipse((S // 2 - r, S // 2 - r, S // 2 + r, S // 2 + r), outline=255, width=max(1, sw * 2 // 3))
+    elif name == "level":
+        import math
+        pts = []
+        for k in range(10):
+            ang = -math.pi / 2 + k * math.pi / 5
+            rad = 0.48 if k % 2 == 0 else 0.20
+            pts.append((int(S * (0.5 + rad * math.cos(ang))), int(S * (0.54 + rad * math.sin(ang)))))
+        d.line(pts + [pts[0]], fill=255, width=sw, joint="curve")
+    else:
+        return
+    mask = mask.resize((size, size), Image.LANCZOS)
+    x0, y0 = int(round(cx - size / 2)), int(round(cy - size / 2))
+    if image.mode == "RGB":
+        image.paste(color, (x0, y0), mask)
+    else:
+        image.paste(0, (x0, y0), mask.point(lambda v: 255 if v > 96 else 0))
+
+
+def _tile_values(sd):
+    out = []
+    for key, *_ in TILES:
+        try:
+            out.append(short_stat(int(getattr(sd, key, 0) or 0)))
+        except (TypeError, ValueError):
+            out.append("0")
+    return out
+
+
+def _fit_font(disp, name, start, floor, fits):
+    f = _font(disp, name, start)
+    for sz in range(start, floor - 1, -1):
+        f = _font(disp, name, sz)
+        if fits(f):
+            break
+    return f
+
+
+def _draw_tile(disp, image, draw, box, key, label, icon_name, tint, rgb, shared=None):
+    """Tall card: label top, icon, number centred below. `shared` = (label_f, num_f)."""
+    sd = disp.shared_data
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    try:
+        val = int(getattr(sd, key, 0) or 0)
+    except (TypeError, ValueError):
+        val = 0
+    accent = _c(disp, draw, tint) if rgb else 0
+    if rgb:
+        _rrect(draw, box, CARD_RADIUS, fill=CARD_FILL, outline=CARD_BORDER, width=1)
+    else:
+        _rrect(draw, box, CARD_RADIUS, outline=0, width=1)
+    pad = CARD_PAD
+    label_f, num_f = shared
+    draw.text((x0 + w / 2, y0 + pad), label, font=label_f, fill=CARD_LABEL if rgb else 0, anchor="mt")
+    label_bot = y0 + pad + label_f.size
+    icon_size = 16 if h >= 70 else 14
+    icon_cy = label_bot + 5 + icon_size / 2
+    draw_icon(image, icon_name, x0 + w / 2, icon_cy, icon_size, accent)
+    area_top = icon_cy + icon_size / 2 + 2
+    area_bot = y1 - pad + 2
+    ink = (accent if val > 0 else CARD_ZERO) if rgb else 0
+    draw.text((x0 + w / 2, (area_top + area_bot) / 2), short_stat(val), font=num_f, fill=ink, anchor="mm")
+
+
+def _draw_tile_wide(disp, image, draw, box, key, label, icon_name, tint, rgb, shared=None, isz=20, pad=10):
+    """Wide card for portrait: icon + label left, number right, one line."""
+    sd = disp.shared_data
+    x0, y0, x1, y1 = box
+    w, h = x1 - x0, y1 - y0
+    try:
+        val = int(getattr(sd, key, 0) or 0)
+    except (TypeError, ValueError):
+        val = 0
+    accent = _c(disp, draw, tint) if rgb else 0
+    if rgb:
+        _rrect(draw, box, CARD_RADIUS, fill=CARD_FILL, outline=CARD_BORDER, width=1)
+    else:
+        _rrect(draw, box, CARD_RADIUS, outline=0, width=1)
+    label_f, num_f = shared
+    draw_icon(image, icon_name, x0 + pad + isz / 2, y0 + h / 2, isz, accent)
+    draw.text((x0 + pad + isz + pad * 0.7, y0 + h / 2), label, font=label_f, fill=CARD_LABEL if rgb else 0, anchor="lm")
+    ink = (accent if val > 0 else CARD_ZERO) if rgb else 0
+    draw.text((x1 - pad, y0 + h / 2), short_stat(val), font=num_f, fill=ink, anchor="rm")
+
+
+def fit_wrapped(disp, text, max_w, max_h, max_lines, name="Creamy.ttf", sizes=(22, 20, 18, 16, 14, 13, 12)):
+    """Largest font whose wrapped text fits max_lines/max_h; else truncate with '…'.
+
+    Returns (font, lines)."""
+    text = str(text or "").strip() or "…"
+    lines, f = [], None
+    for sz in sizes:
+        f = _font(disp, name, sz)
+        lh = sz + 4
+        lines = wrap_words(f, text, max_w)
+        if len(lines) <= max_lines and len(lines) * lh <= max_h:
+            return f, lines
+    cap = max(1, min(max_lines, max_h // (f.size + 4)))
+    lines = wrap_words(f, text, max_w)
+    if len(lines) > cap:
+        lines = lines[:cap]
+        lines[-1] = clip_text(f, lines[-1] + " …", max_w) if f.getlength(lines[-1] + " …") > max_w else lines[-1] + " …"
+    return f, lines
+
+
+def _draw_bubble(disp, draw, box, rgb, tail="left", max_lines=2):
+    sd = disp.shared_data
+    x0, y0, x1, y1 = box
+    if y1 - y0 < 30:
+        return
+    bg = BUBBLE_BG if rgb else 1
+    _rrect(draw, box, 12, fill=bg, outline=_c(disp, draw, "frame"), width=2)
+    try:
+        if tail == "left":
+            ty = (y0 + y1) // 2
+            draw.polygon([(x0 + 2, ty - 10), (x0 - 12, ty + 2), (x0 + 2, ty + 12)], fill=bg)
+        elif tail == "down":
+            tx = x0 + int((x1 - x0) * 0.62)
+            draw.polygon([(tx - 9, y1 - 2), (tx + 1, y1 + 10), (tx + 9, y1 - 2)], fill=bg)
+    except Exception:
+        pass
+    pad = 10
+    f, lines = fit_wrapped(disp, getattr(sd, "ragnarsays", ""), (x1 - x0) - 2 * pad,
+                           (y1 - y0) - 2 * pad + 2, max_lines)
+    ink = BUBBLE_INK if rgb else 0
+    lh = f.size + 4
+    y = (y0 + y1) / 2 - len(lines) * lh / 2
+    for line in lines:
+        draw.text((x0 + pad, y), line, font=f, fill=ink)
+        y += lh
+
+
+def wrap_words(font, text, max_w):
+    words = str(text or "").split()
+    lines, cur = [], ""
+    for w in words:
+        trial = (cur + " " + w).strip()
+        if font.getlength(trial) <= max_w:
+            cur = trial
+        else:
+            if cur:
+                lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+# ---------------------------------------------------------------- pages
+
+def _hdr(facts_cache):
+    return facts_cache.get("header") if facts_cache else {}
+
+
+def _net(facts_cache):
+    return facts_cache.get("network") if facts_cache else {}
+
+
+def render_dashboard(disp, image, draw, W, H, facts_cache=None):
+    """Dashboard: header, avatar + 2x5 stat cards + short bubble, footer."""
+    sd = disp.shared_data
+    rgb = getattr(image, "mode", "1") == "RGB"
+    inset = PP_AVATAR_INSET
+    draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
+    hdr, net = _hdr(facts_cache), _net(facts_cache)
+    header_h = draw_header(disp, image, draw, W, hdr=hdr, show_badge=False)
+    footer_top = draw_footer(disp, draw, W, H, PAGE_DASHBOARD, net, hdr)
+    body_top = header_h + 7
+    body_bot = footer_top - 7
+    label, tint = describe_status_chip(_status(sd))
+    values = _tile_values(sd)
+
+    if W >= H:
+        # Left column: speech bubble on top, avatar below standing on the
+        # footer rule (its flat bottom cut lines up with the line), so the
+        # column has no dead band. Right column: status chip as a heading,
+        # then the ten stats as 5 rows x 2 wide cards.
+        col_w = 178
+        gap = 4
+        art = min(col_w - 4, body_bot - body_top - 64)       # art is square
+        art_top = footer_top - art
+        _draw_bubble(disp, draw, (inset, body_top, inset + col_w, art_top - 12), rgb,
+                     tail="down", max_lines=3)
+        _draw_avatar(image, sd, (inset, art_top, inset + col_w, footer_top), rgb, align="bottom")
+        rx0, rx1 = inset + col_w + 12, W - inset
+        chip_h = _chip_height(disp, label, rx1 - rx0)
+        idle_w = _draw_chip_left(disp, draw, label, tint, rx0, body_top, rx1 - rx0, rgb)
+        # Mode badge (AUTO/MANUAL) now rides beside the status chip instead of
+        # crowding the unit name in the header.
+        mode_manual = bool(getattr(sd, "manual_mode", False))
+        mode_label = "MANUAL" if mode_manual else "AUTO"
+        mode_tint = "warn" if mode_manual else "b5"
+        mode_x = rx0 + idle_w + 8
+        _draw_chip_left(disp, draw, mode_label, mode_tint, mode_x, body_top, rx1 - mode_x, rgb)
+        top = body_top + chip_h + 6
+        rows = 5
+        row_h = (body_bot - top - gap * (rows - 1)) // rows
+        cw = ((rx1 - rx0) - gap) // 2
+        label_f = _fit_font(disp, "ArialB.TTF", 13, 9, lambda f: all(f.getlength(t[1]) <= cw - 76 for t in TILES))
+        num_f = _fit_font(disp, "ArialB.TTF", 22, 12, lambda f: all(f.getlength(v) <= 40 for v in values))
+        for i, (key, lab, icon, tnt) in enumerate(TILES):
+            r, c = divmod(i, 2)
+            bx = rx0 + c * (cw + gap)
+            by = top + r * (row_h + gap)
+            _draw_tile_wide(disp, image, draw, (bx, by, bx + cw, by + row_h), key, lab, icon, tnt, rgb,
+                            (label_f, num_f), isz=16, pad=8)
+        return
+
+    # Portrait 320x480: avatar standing on a rule under the band, bubble and
+    # status chip beside it, then 5 rows x 2 wide cards.
+    col_w = 128
+    band_h = 132
+    band_bot = body_top + band_h
+    draw.line((inset, band_bot, W - inset, band_bot), fill=_c(disp, draw, "frame"))
+    _draw_avatar(image, sd, (inset, body_top, inset + col_w, band_bot), rgb, align="bottom")
+    rx0 = inset + col_w + 16
+    chip_h = _chip_height(disp, label, W - inset - rx0)
+    # Status + mode pills side by side (mirrors the landscape dashboard) so the
+    # mode badge rides beside Idle instead of crowding the name in the header.
+    chip_top = band_bot - 6 - chip_h
+    idle_w = _draw_chip_left(disp, draw, label, tint, rx0, chip_top, W - inset - rx0, rgb)
+    mode_manual = bool(getattr(sd, "manual_mode", False))
+    mode_label = "MANUAL" if mode_manual else "AUTO"
+    mode_tint = "warn" if mode_manual else "b5"
+    mode_x = rx0 + idle_w + 8
+    _draw_chip_left(disp, draw, mode_label, mode_tint, mode_x, chip_top, W - inset - mode_x, rgb)
+    _draw_bubble(disp, draw, (rx0, body_top + 2, W - inset, band_bot - chip_h - 12),
+                 rgb, tail="left", max_lines=4)
+    gap = 4
+    top = body_top + band_h + 8
+    rows = 5
+    row_h = (body_bot - top - gap * (rows - 1)) // rows
+    cw = ((W - 2 * inset) - gap) // 2
+    label_f = _fit_font(disp, "ArialB.TTF", 14, 10, lambda f: all(f.getlength(t[1]) <= cw - 90 for t in TILES))
+    num_f = _fit_font(disp, "ArialB.TTF", 26, 12, lambda f: all(f.getlength(v) <= 64 for v in values))
+    for i, (key, lab, icon, tnt) in enumerate(TILES):
+        r, c = divmod(i, 2)
+        bx = inset + c * (cw + gap)
+        by = top + r * (row_h + gap)
+        _draw_tile_wide(disp, image, draw, (bx, by, bx + cw, by + row_h), key, lab, icon, tnt, rgb, (label_f, num_f))
+
+
+def _draw_rows(disp, draw, rows, x0, x1, y, row_h, label_w, label_f, value_f):
+    for label, value, tint in rows:
+        draw.text((x0, y), label, font=label_f, fill=_c(disp, draw, "dim"))
+        val = clip_text(value_f, value, (x1 - x0) - label_w)
+        draw.text((x0 + label_w, y - 1), val, font=value_f, fill=_c(disp, draw, tint or "ink"))
+        y += row_h
+    return y
+
+
+def _draw_bar(disp, draw, box, frac, tint):
+    x0, y0, x1, y1 = box
+    frac = max(0.0, min(1.0, float(frac or 0)))
+    _rrect(draw, box, 4, outline=_c(disp, draw, "frame"), width=1)
+    if frac > 0:
+        _rrect(draw, (x0 + 2, y0 + 2, x0 + 2 + int((x1 - x0 - 4) * frac), y1 - 2), 3, fill=_c(disp, draw, tint))
+
+
+def render_network(disp, image, draw, W, H, facts=None, hdr=None):
+    facts = facts or {}
+    inset = PP_AVATAR_INSET
+    draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
+    header_h = draw_header(disp, image, draw, W, subtitle="NETWORK", hdr=hdr)
+    footer_top = draw_footer(disp, draw, W, H, PAGE_NETWORK, facts, hdr)
+    label_f = _font(disp, "Arial.ttf", 13)
+    value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
+    big_f = _font(disp, "ArialB.TTF", 24)
+    y = header_h + 8
+    ip = facts.get("lan_ip") or "no address"
+    draw.text((inset, y), "Dashboard", font=label_f, fill=_c(disp, draw, "dim"))
+    draw.text((inset, y + 15), clip_text(big_f, f"http://{ip}:8000", W - 2 * inset),
+              font=big_f, fill=_c(disp, draw, "b5"))
+    y += 48
+    ssid = facts.get("ssid") or "not on Wi-Fi"
+    rows = [
+        ("Wi-Fi", ssid, "good" if facts.get("ssid") else "warn"),
+        ("Tailscale", facts.get("tailscale_ip") or "off", "b6" if facts.get("tailscale_ip") else "dim"),
+        ("Gateway", facts.get("gateway") or "none", "ink"),
+        ("Host", facts.get("hostname") or "?", "ink"),
+    ]
+    y = _draw_rows(disp, draw, rows, inset, W - inset, y, 23, 92, label_f, value_f)
+    y += 2
+    draw.line((inset, y, W - inset, y), fill=_c(disp, draw, "frame"))
+    y += 5
+    draw.text((inset, y), "Interfaces", font=label_f, fill=_c(disp, draw, "dim"))
+    y += 17
+    if_f = _font(disp, "DejaVuSansMono.ttf", 13)
+    ifaces = sorted(facts.get("interfaces") or [], key=lambda i: (not i.get("ip"), i.get("name", "")))
+    max_rows = max(1, (footer_top - 4 - y) // 17)
+    cols = 2 if W >= H and len(ifaces) > max_rows else 1
+    col_w = (W - 2 * inset) // cols
+    for n, i in enumerate(ifaces[: max_rows * cols]):
+        cx = inset + (n // max_rows) * col_w
+        cy = y + (n % max_rows) * 17
+        up = str(i.get("state", "")).upper() == "UP"
+        draw.ellipse((cx, cy + 4, cx + 8, cy + 12), fill=_c(disp, draw, "good" if up else "dim"))
+        txt = f"{i.get('name', '?'):<10} {i.get('ip') or '-'}"
+        draw.text((cx + 14, cy), clip_text(if_f, txt, col_w - 18), font=if_f,
+                  fill=_c(disp, draw, "ink" if up else "dim"))
+
+
+def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
+    facts = facts or {}
+    inset = PP_AVATAR_INSET
+    draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
+    header_h = draw_header(disp, image, draw, W, subtitle="SYSTEM", hdr=hdr)
+    footer_top = draw_footer(disp, draw, W, H, PAGE_SYSTEM, net, hdr)
+    label_f = _font(disp, "Arial.ttf", 13)
+    value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
+    y = header_h + 10
+    temp = facts.get("cpu_temp_c")
+    load = facts.get("load") or (0.0, 0.0, 0.0)
+    cpus = max(1, int(facts.get("cpus") or 1))
+    mem_used, mem_total = facts.get("mem_used", 0), facts.get("mem_total", 0)
+    disk_used, disk_total = facts.get("disk_used", 0), facts.get("disk_total", 0)
+    meters = [
+        ("CPU temp", f"{temp:.0f}°C" if temp is not None else "?",
+         (temp or 0) / 85.0, "bad" if (temp or 0) >= 75 else "warn" if (temp or 0) >= 65 else "good"),
+        ("Load", f"{load[0]:.2f}  {load[1]:.2f}  {load[2]:.2f}",
+         load[0] / cpus, "bad" if load[0] >= cpus else "warn" if load[0] >= cpus * 0.7 else "good"),
+        ("Memory", f"{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}",
+         (mem_used / mem_total) if mem_total else 0, "warn" if mem_total and mem_used / mem_total > 0.85 else "b5"),
+        ("Disk", f"{fmt_bytes(disk_used)} / {fmt_bytes(disk_total)}",
+         (disk_used / disk_total) if disk_total else 0, "warn" if disk_total and disk_used / disk_total > 0.85 else "b5"),
+    ]
+    label_w = 92
+    step = 41 if W >= H else 52
+    for label, text, frac, tint in meters:
+        draw.text((inset, y), label, font=label_f, fill=_c(disp, draw, "dim"))
+        draw.text((inset + label_w, y - 2), clip_text(value_f, text, W - 2 * inset - label_w),
+                  font=value_f, fill=_c(disp, draw, "ink"))
+        _draw_bar(disp, draw, (inset, y + 20, W - inset, y + 32), frac, tint)
+        y += step
+    y += 0
+    draw.line((inset, y, W - inset, y), fill=_c(disp, draw, "frame"))
+    y += 7
+    rows = [
+        ("Uptime", fmt_duration(facts.get("uptime_s")), "ink"),
+        ("Ragnar", str(facts.get("version") or "?"), "title"),
+    ]
+    _draw_rows(disp, draw, rows, inset, W - inset, y, 23, label_w, label_f, value_f)
+
+
+def render_page(disp, page, image, draw, W, H, facts_cache=None):
+    hdr, net = _hdr(facts_cache), _net(facts_cache)
+    if page == PAGE_NETWORK:
+        return render_network(disp, image, draw, W, H, net, hdr)
+    if page == PAGE_SYSTEM:
+        facts = facts_cache.get("system") if facts_cache else {}
+        return render_system(disp, image, draw, W, H, facts, hdr, net)
+    return render_dashboard(disp, image, draw, W, H, facts_cache)
+
+
+def render_stopped_frame(size=LANDSCAPE, fontdir=None, note=None):
+    """Clean last frame for shutdown: says Ragnar stopped, and when."""
+    W, H = size
+    img = Image.new("RGB", (W, H), COLORS["bg"])
+    d = ImageDraw.Draw(img)
+
+    def font(name, sz):
+        try:
+            return ImageFont.truetype(os.path.join(fontdir or "", name), sz)
+        except Exception:
+            try:
+                return ImageFont.load_default(sz)
+            except TypeError:
+                return ImageFont.load_default()
+
+    big = font("Viking.TTF", 30)
+    small = font("Arial.ttf", 15)
+    d.text((W / 2, H / 2 - 26), "Ragnar stopped", font=big, fill=COLORS["title"], anchor="mm")
+    d.text((W / 2, H / 2 + 12), _local_now().strftime("%I:%M %p  %a %d %b").lstrip("0"), font=small, fill=COLORS["ink"], anchor="mm")
+    d.text((W / 2, H / 2 + 36), note or "restarting, or Pwnagotchi mode (:8080)",
+           font=small, fill=COLORS["dim"], anchor="mm")
+    return img
+
+
+# ---------------------------------------------------------------- inputs
+
+_EV_KEY = 1
+_BTN_TOUCH = 330
+_EVENT_FMT = "llHHi"
+_EVENT_SIZE = struct.calcsize(_EVENT_FMT)
+
+
+def find_touch_device(proc_devices="/proc/bus/input/devices"):
+    """/dev/input/eventN of the first touchscreen (MPI3501: ADS7846)."""
+    name, handlers = "", ""
+    for line in _read(proc_devices).splitlines() + [""]:
+        if line.startswith("N: Name="):
+            name = line.split("=", 1)[1].strip('"')
+        elif line.startswith("H: Handlers="):
+            handlers = line.split("=", 1)[1]
+        elif not line.strip():
+            if name and re.search(r"touch|ads7846", name, re.I):
+                m = re.search(r"\bevent\d+\b", handlers)
+                if m:
+                    return "/dev/input/" + m.group(0)
+            name, handlers = "", ""
+    return None
+
+
+class TouchTapListener(threading.Thread):
+    """Calls on_tap() on each finger-down on the touchscreen (raw evdev, no deps)."""
+
+    def __init__(self, on_tap, path=None, stop_event=None, log=None):
+        super().__init__(name="RagnarFbTouch", daemon=True)
+        self.on_tap = on_tap
+        self.path = path or find_touch_device()
+        self.stop_event = stop_event or threading.Event()
+        self.log = log
+
+    def run(self):
+        if not self.path:
+            return
+        try:
+            fh = open(self.path, "rb", buffering=0)
+        except OSError as exc:
+            if self.log:
+                self.log.warning(f"touch listener off ({self.path}): {exc}")
+            return
+        if self.log:
+            self.log.info(f"Touch tap = next page ({self.path})")
+        import select
+        with fh:
+            while not self.stop_event.is_set():
+                try:
+                    ready, _, _ = select.select([fh], [], [], 0.5)
+                    if not ready:
+                        continue
+                    data = fh.read(_EVENT_SIZE * 16)
+                except OSError:
+                    return
+                for off in range(0, len(data) - _EVENT_SIZE + 1, _EVENT_SIZE):
+                    _s, _us, etype, code, value = struct.unpack_from(_EVENT_FMT, data, off)
+                    if etype == _EV_KEY and code == _BTN_TOUCH and value == 1:
+                        try:
+                            self.on_tap()
+                        except Exception:
+                            pass
+
+
+class GpioKeyListener:
+    """A button from a BCM pin to GND (internal pull-up) = next page."""
+
+    RESERVED = {5: "KEY1 / Pwnagotchi swap", 6: "KEY2 flip", 22: "MPI3501 backlight",
+                24: "MPI3501 DC", 25: "MPI3501 reset", 17: "touch IRQ",
+                7: "SPI CE1", 8: "SPI CE0", 9: "SPI MISO", 10: "SPI MOSI", 11: "SPI SCLK"}
+
+    def __init__(self, pin, on_press, log=None):
+        self.pin = int(pin)
+        self.on_press = on_press
+        self.log = log
+        self._btn = None
+
+    def start(self):
+        if self.pin < 0:
+            return False
+        if self.pin in self.RESERVED:
+            if self.log:
+                self.log.warning(f"GPIO {self.pin} is used by {self.RESERVED[self.pin]}; page key off")
+            return False
+        try:
+            from gpiozero import Button
+            self._btn = Button(self.pin, pull_up=True, bounce_time=0.15)
+            self._btn.when_pressed = lambda: self.on_press()
+            if self.log:
+                self.log.info(f"GPIO {self.pin} button = next page")
+            return True
+        except Exception as exc:
+            if self.log:
+                self.log.warning(f"GPIO {self.pin} page key unavailable: {exc}")
+            return False
+
+    def close(self):
+        try:
+            if self._btn is not None:
+                self._btn.close()
+        except Exception:
+            pass
+
+
+def consume_trigger_file(path=TRIGGER_FILE) -> bool:
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- preview stub
+
+class StubShared:
+    """Sample shared_data for previews and tests (no hardware, no Ragnar)."""
+
+    def __init__(self, assets_root=None, **stats):
+        self.config = {"mesh_enabled": True, "mesh_viking_name": "Freydis Ironside"}
+        self.manual_mode = True
+        self.wifi_connected = True
+        self.network_connected = True
+        self.wifi_signal_quality = 73
+        self.ragnarorch_status = "IDLE"
+        self.ragnarsays = "A bot without a task is like a fish without water."
+        self.targetnbr, self.portnbr, self.vulnnbr = 29, 41, 201
+        self.crednbr, self.attacksnbr = 288, 22
+        self.zombiesnbr, self.networkkbnbr, self.datanbr = 0, 30, 0
+        self.coinnbr, self.levelnbr = 11845, 60
+        for k, v in stats.items():
+            setattr(self, k, v)
+        self.fontdir = os.path.join(assets_root, "resources", "fonts") if assets_root else ""
+        self.imagegen = None
+        self._sprite = None
+        if assets_root:
+            static = os.path.join(assets_root, "resources", "images", "static")
+            for attr in ("target", "port", "vuln", "cred", "attacks"):
+                p = os.path.join(static, f"{attr}.bmp")
+                if os.path.exists(p):
+                    setattr(self, attr, Image.open(p).convert("1"))
+            p = os.path.join(assets_root, "resources", "images", "status", "woman", "color",
+                             "idle_laptop_wink_r.png")
+            if os.path.exists(p):
+                self._sprite = Image.open(p).convert("RGBA")
+                self.imagegen = self._sprite
+
+    def color_sprite(self, frame=None):
+        return self._sprite
+
+    def update_ragnarstatus(self):
+        return None
+
+
+class StubDisplay:
+    def __init__(self, shared):
+        self.shared_data = shared
+        self.config = shared.config
+        self._fonts = {}
+
+    def _wd_c(self, draw, key):
+        return COLORS.get(key, COLORS["ink"]) if getattr(draw, "mode", "RGB") == "RGB" else 0
+
+    def _font_at(self, name, size):
+        key = (name, int(size))
+        if key not in self._fonts:
+            try:
+                self._fonts[key] = ImageFont.truetype(os.path.join(self.shared_data.fontdir, name), int(size))
+            except Exception:
+                try:
+                    self._fonts[key] = ImageFont.load_default(int(size))
+                except TypeError:
+                    self._fonts[key] = ImageFont.load_default()
+        return self._fonts[key]
+
+    def _unit_display_title(self):
+        name = (self.config.get("mesh_viking_name") or "").split()
+        if not self.config.get("mesh_enabled") or not name:
+            return "RAGNAR"
+        return (name[0] + (" " + name[1][0] if len(name) > 1 else "")).upper()
+
+    def get_wifi_ip_last_octet(self):
+        return ".50"
+
+
+SAMPLE_HEADER = {"ssid": "RagnarLab", "dbm": -52, "battery_pct": 82.0, "charging": False}
+
+SAMPLE_NETWORK = {
+    "hostname": "ragnar",
+    "ssid": "RagnarLab",
+    "lan_ip": "192.168.1.50",
+    "gateway": "192.168.1.1",
+    "tailscale_ip": "100.64.0.10",
+    "interfaces": [
+        {"name": "wlan0", "ip": "192.168.1.50", "prefix": 24, "state": "UP"},
+        {"name": "tailscale0", "ip": "100.64.0.10", "prefix": 32, "state": "UP"},
+        {"name": "eth0", "ip": "", "prefix": 0, "state": "DOWN"},
+        {"name": "usb0", "ip": "", "prefix": 0, "state": "DOWN"},
+    ],
+}
+SAMPLE_SYSTEM = {
+    "cpu_temp_c": 52.1, "load": (0.42, 0.61, 0.55), "cpus": 4,
+    "mem_used": 1_350_000_000, "mem_total": 3_900_000_000,
+    "disk_used": 21_400_000_000, "disk_total": 58_000_000_000,
+    "uptime_s": 4 * 3600 + 12 * 60, "version": "299fd4c",
+}

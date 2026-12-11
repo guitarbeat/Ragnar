@@ -5444,17 +5444,20 @@ class Display:
 
                 # Stats — positions scaled to fill the physical width/height,
                 # but icon images stay at their original pixel size.
+                # avatar_bottom_inset (MPI3501 fb0 path): raise footer art/stats
+                # so the head-and-shoulders crop is not flush to the glass edge.
+                inset = int(getattr(self.shared_data, "avatar_bottom_inset", 0) or 0)
                 stats = [
                     (self.shared_data.target,    (int(8 * sx),   int(22 * sy)), (int(28 * sx),  int(22 * sy)), str(self.shared_data.targetnbr)),
                     (self.shared_data.port,      (int(47 * sx),  int(22 * sy)), (int(67 * sx),  int(22 * sy)), str(self.shared_data.portnbr)),
                     (self.shared_data.vuln,      (int(86 * sx),  int(22 * sy)), (int(106 * sx), int(22 * sy)), str(self.shared_data.vulnnbr)),
                     (self.shared_data.cred,      (int(8 * sx),   int(41 * sy)), (int(28 * sx),  int(41 * sy)), str(self.shared_data.crednbr)),
-                    (self.shared_data.money,     (int(3 * sx),   int(172 * sy)), (int(3 * sx),  int(192 * sy)), str(self.shared_data.coinnbr)),
-                    (self.shared_data.level,     (int(2 * sx),   int(217 * sy)), (int(4 * sx),  int(237 * sy)), str(self.shared_data.levelnbr)),
+                    (self.shared_data.money,     (int(3 * sx),   int(172 * sy) - inset), (int(3 * sx),  int(192 * sy) - inset), str(self.shared_data.coinnbr)),
+                    (self.shared_data.level,     (int(2 * sx),   int(217 * sy) - inset), (int(4 * sx),  int(237 * sy) - inset), str(self.shared_data.levelnbr)),
                     (self.shared_data.zombie,    (int(47 * sx),  int(41 * sy)), (int(67 * sx),  int(41 * sy)), str(self.shared_data.zombiesnbr)),
-                    (self.shared_data.networkkb, (int(102 * sx), int(190 * sy)), (int(102 * sx), int(208 * sy)), str(self.shared_data.networkkbnbr)),
+                    (self.shared_data.networkkb, (int(102 * sx), int(190 * sy) - inset), (int(102 * sx), int(208 * sy) - inset), str(self.shared_data.networkkbnbr)),
                     (self.shared_data.data,      (int(86 * sx),  int(41 * sy)), (int(106 * sx), int(41 * sy)), str(self.shared_data.datanbr)),
-                    (self.shared_data.attacks,   (int(100 * sx), int(218 * sy)), (int(102 * sx), int(237 * sy)), str(self.shared_data.attacksnbr)),
+                    (self.shared_data.attacks,   (int(100 * sx), int(218 * sy) - inset), (int(102 * sx), int(237 * sy) - inset), str(self.shared_data.attacksnbr)),
                 ]
 
                 for img, img_pos, text_pos, text in stats:
@@ -5485,7 +5488,7 @@ class Display:
                 # Character image — centred on the full canvas
                 if self.main_image is not None:
                     cx = (W - self.main_image.width) // 2
-                    cy = H - self.main_image.height
+                    cy = H - self.main_image.height - inset
                     image.paste(self.main_image, (cx, cy))
                 else:
                     logger.error("Main image not found in shared_data.")
