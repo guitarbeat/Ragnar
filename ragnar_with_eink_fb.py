@@ -128,10 +128,16 @@ def _read_fb_size():
 
 
 def _unbind_fbcon() -> None:
-    """Keep the kernel console from painting over the e-ink blit."""
+    """Keep the kernel console from painting over the e-ink blit.
+
+    Once unbound successfully, this is a no-op (no sysfs open per frame).
+    """
     global _vtcon_unbound
+    if _vtcon_unbound:
+        return
     try:
         if not os.path.exists(VTCON1_BIND):
+            _vtcon_unbound = True  # nothing to unbind on this host
             return
         try:
             with open(VTCON1_BIND, "r", encoding="ascii") as fh:
@@ -142,8 +148,7 @@ def _unbind_fbcon() -> None:
             pass
         with open(VTCON1_BIND, "w", encoding="ascii") as fh:
             fh.write("0\n")
-        if not _vtcon_unbound:
-            logger.info("Unbound vtcon1 (fbcon) so fb0 stays on the e-ink view")
+        logger.info("Unbound vtcon1 (fbcon) so fb0 stays on the e-ink view")
         _vtcon_unbound = True
     except OSError as exc:
         logger.warning(f"Could not unbind vtcon1: {exc}")
@@ -396,6 +401,13 @@ def _sync_orientation(display) -> None:
         helper = getattr(shared_data, "epd_helper", None)
         if helper is not None:
             helper.rotation = want
+            if hasattr(helper, "invalidate_size_cache"):
+                helper.invalidate_size_cache()
+            # Force a real rewrite after orientation change.
+            if hasattr(helper, "_last_packed"):
+                helper._last_packed = None
+        shared_data.fb_paint_key = None
+        shared_data.fb_cached_frame = None
         logger.info(f"Orientation → {want} ({shared_data.width}x{shared_data.height})")
         _ROTATION = want
 
@@ -432,14 +444,52 @@ def _patch_page_sleep() -> None:
     Display._sleep_interruptible = _sleep_interruptible
 
 
+def _assert_display_hooks() -> None:
+    """Fail loudly if upstream renamed the Display methods we monkey-patch."""
+    required = (
+        "_render_main_cardputer",
+        "_cardputer_landscape",
+        "_lcd_color_panel",
+        "_sleep_interruptible",
+    )
+    missing = [n for n in required if not callable(getattr(Display, n, None))]
+    if missing:
+        msg = (
+            "MPI3501 fb0 dashboard: upstream display.Display is missing "
+            f"{missing} — glass patches cannot attach. Update ragnar_with_eink_fb.py."
+        )
+        logger.error(msg)
+        raise RuntimeError(msg)
+    logger.info(f"Display hooks present for fb0 patches: {', '.join(required)}")
+
+
 def _patch_photopainter_dashboard_layout() -> None:
     """Dashboard / Network / System pages, landscape or portrait (fx renderers)."""
+    _assert_display_hooks()
     _orig = getattr(
         Display, "_render_main_cardputer_unscaled", Display._render_main_cardputer
     )
 
     def _render_main_pp_dashboard(self, image, draw, W, H):
-        fx.render_page(self, _PAGES.current(), image, draw, W, H, facts_cache=_FACTS)
+        page = _PAGES.current()
+        key = fx.paint_key(self, page, W, H, facts_cache=_FACTS)
+        cached = getattr(shared_data, "fb_cached_frame", None)
+        if (
+            key == getattr(shared_data, "fb_paint_key", object())
+            and cached is not None
+            and getattr(cached, "size", None) == (W, H)
+            and getattr(image, "size", None) == (W, H)
+        ):
+            image.paste(cached, (0, 0))
+            shared_data.fb_paint_unchanged = True
+            return
+        fx.render_page(self, page, image, draw, W, H, facts_cache=_FACTS)
+        try:
+            shared_data.fb_cached_frame = image.copy()
+        except Exception:
+            shared_data.fb_cached_frame = None
+        shared_data.fb_paint_key = key
+        shared_data.fb_paint_unchanged = False
 
     Display._render_main_cardputer = _render_main_pp_dashboard
     Display._render_main_cardputer_unscaled = _orig
@@ -966,11 +1016,14 @@ class Fb0EPDHelper:
     def __init__(self, fb_path: str = FB_PATH):
         self.fb_path = fb_path
         self.width, self.height = _read_fb_size()
+        self._size_cached = True
         self._lock = threading.Lock()
         self._bgrx = True  # ili9486drmfb on this image expects B,G,R,X
         self._pil = None
         self._boost_contrast = False
         self.rotation = 0  # screen_reversed, applied here (upstream held at 0)
+        self._last_packed = None  # bytes of last successful BGRX write
+        self._pack_buf = None
 
     def _pil_mod(self):
         if self._pil is None:
@@ -989,6 +1042,7 @@ class Fb0EPDHelper:
         try:
             with open(self.fb_path, "wb") as fb:
                 fb.write(b"\x00" * (self.width * self.height * 4))
+            self._last_packed = None
         except OSError as exc:
             logger.warning(f"fb0 clear failed: {exc}")
 
@@ -1000,6 +1054,14 @@ class Fb0EPDHelper:
 
     def display_full(self, image):
         self._blit(image)
+
+    def invalidate_size_cache(self):
+        self._size_cached = False
+
+    def _ensure_size(self):
+        if not self._size_cached:
+            self.width, self.height = _read_fb_size()
+            self._size_cached = True
 
     def _prepare_rgb(self, image):
         Image = self._pil_mod()
@@ -1046,43 +1108,65 @@ class Fb0EPDHelper:
             )
         return rgb
 
+    @staticmethod
+    def _pack_bgrx(rgb) -> bytes:
+        """Fast BGRX packing via PIL channel swap (C path, not a Python pixel loop)."""
+        # Ensure RGB then build RGBA with channels reordered to B,G,R,A(=0).
+        if rgb.mode != "RGB":
+            rgb = rgb.convert("RGB")
+        r, g, b = rgb.split()
+        # Fully opaque alpha; DRM ignores it but keeps 4-byte stride.
+        from PIL import Image as _Image
+        a = _Image.new("L", rgb.size, 0)
+        return _Image.merge("RGBA", (b, g, r, a)).tobytes()
+
+    def _heartbeat(self):
+        """Keep /api/lcd/status 'Frames reaching the glass' fresh on skipped blits."""
+        shared_data.fb_last_blit = time.time()
+
     def _blit(self, image) -> None:
         try:
-            _unbind_fbcon()
-            self.width, self.height = _read_fb_size()
+            # Paint-key short circuit (set by the dashboard renderer): nothing
+            # changed, so skip pack + write but heartbeat last_blit.
+            if getattr(shared_data, "fb_paint_unchanged", False):
+                shared_data.fb_paint_unchanged = False
+                self._heartbeat()
+                return
+
+            _unbind_fbcon()  # no-op after first successful unbind
+            self._ensure_size()
             rgb = self._prepare_rgb(image)
             if rgb.size != (self.width, self.height):
                 Image = self._pil_mod()
                 rgb = rgb.resize((self.width, self.height), Image.NEAREST)
-            raw = rgb.tobytes()
-            n = self.width * self.height
-            out = bytearray(n * 4)
+
             if self._bgrx:
-                for i in range(n):
-                    o = i * 4
-                    p = i * 3
-                    out[o] = raw[p + 2]
-                    out[o + 1] = raw[p + 1]
-                    out[o + 2] = raw[p]
-                    out[o + 3] = 0
+                packed = self._pack_bgrx(rgb)
             else:
-                for i in range(n):
-                    o = i * 4
-                    p = i * 3
-                    out[o] = raw[p]
-                    out[o + 1] = raw[p + 1]
-                    out[o + 2] = raw[p + 2]
-                    out[o + 3] = 0
+                # RGBX fallback
+                from PIL import Image as _Image
+                r, g, b = rgb.split()
+                a = _Image.new("L", rgb.size, 0)
+                packed = _Image.merge("RGBA", (r, g, b, a)).tobytes()
+
+            # Deduplicate identical frames (covers upstream's double display_partial).
+            if packed == self._last_packed:
+                self._heartbeat()
+                return
+
             with self._lock:
                 with open(self.fb_path, "wb") as fb:
-                    fb.write(out)
-            # Health breadcrumbs for /api/lcd/status (System -> MPI3501 card).
+                    fb.write(packed)
+            self._last_packed = packed
             shared_data.fb_frames = int(getattr(shared_data, "fb_frames", 0) or 0) + 1
             shared_data.fb_last_blit = time.time()
             shared_data.fb_last_error = None
         except Exception as exc:
+            # Force a size re-read next time in case the mode flipped.
+            self._size_cached = False
             shared_data.fb_last_error = str(exc)
             logger.error(f"fb0 blit failed: {exc}")
+
 
 
 class Ragnar:

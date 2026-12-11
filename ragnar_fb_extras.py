@@ -83,11 +83,11 @@ COLORS = {
     "pink": (255, 125, 175),
     "gold": (255, 200, 90),
 }
-BUBBLE_BG = (236, 236, 228)
+BUBBLE_BG = (210, 210, 200)  # softer cream — less TN glare than near-white
 BUBBLE_INK = (20, 20, 24)
 
 # Dashboard geometry (landscape values match the 2026-12-06 look exactly).
-PP_AVATAR_INSET = 10
+PP_AVATAR_INSET = 12  # was 10; more clearance from MPI3501 metal bezel
 PP_AVATAR_COL_W = 148
 
 # Config keys (all optional; defaults keep the old behaviour plus the pages).
@@ -262,12 +262,22 @@ def network_facts():
             if i["name"].startswith("tailscale"):
                 ts_ip = i["ip"]
     ssid = _run(["iwgetid", "-r"]).strip()
+    dns = []
+    for line in _read("/etc/resolv.conf").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            ip = parts[1]
+            if ip not in dns and not ip.startswith("127."):
+                dns.append(ip)
+            if len(dns) >= 2:
+                break
     return {
         "hostname": socket.gethostname(),
         "ssid": ssid,
         "lan_ip": lan_ip,
         "gateway": gw or "",
         "tailscale_ip": ts_ip,
+        "dns": dns,
         "interfaces": ifaces,
     }
 
@@ -307,16 +317,33 @@ def system_facts(repo_dir="/home/ragnar/Ragnar"):
     avail = mem.get("MemAvailable", 0)
     facts["mem_used"] = max(0, total - avail)
     facts["mem_total"] = total
+    facts["mem_avail"] = avail
     try:
         du = shutil.disk_usage("/")
         facts["disk_used"], facts["disk_total"] = du.used, du.total
+        facts["disk_free"] = du.free
     except OSError:
-        facts["disk_used"] = facts["disk_total"] = 0
+        facts["disk_used"] = facts["disk_total"] = facts["disk_free"] = 0
     try:
         facts["uptime_s"] = float(_read("/proc/uptime", "0").split()[0])
     except (ValueError, IndexError):
         facts["uptime_s"] = 0.0
     facts["version"] = ragnar_version(repo_dir)
+    # Thermal throttle flags from Raspberry Pi firmware (bitfield); 0 = ok.
+    throttle_raw = _run(["vcgencmd", "get_throttled"]).strip()
+    m = re.search(r"0x([0-9a-fA-F]+)", throttle_raw)
+    if m:
+        bits = int(m.group(1), 16)
+        facts["throttled_bits"] = bits
+        facts["throttled"] = bool(bits & 0xF)          # under-voltage / throttle now
+        facts["throttled_hist"] = bool(bits & 0xF0000)  # happened since boot
+    else:
+        facts["throttled_bits"] = None
+        facts["throttled"] = False
+        facts["throttled_hist"] = False
+    # ragnar.service state (is-active is cheap; never call from paint path).
+    st = _run(["systemctl", "is-active", "ragnar.service"]).strip() or "unknown"
+    facts["ragnar_service"] = st
     return facts
 
 
@@ -707,11 +734,14 @@ def draw_header(disp, image, draw, W, subtitle=None, hdr=None, show_badge=True):
     return HEADER_H
 
 
-def draw_footer(disp, draw, W, H, page, net=None, hdr=None):
+def draw_footer(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, show_tailscale=False):
     """Bottom chrome: dashboard URL left; 'Dashboard 1/3  5:37 PM' right.
 
     Portrait is two lines (URL + time, then Wi-Fi name + page), since the
-    header has no room for the Wi-Fi name there."""
+    header has no room for the Wi-Fi name there. `hide_url` drops the left URL
+    when the page body already shows it. `show_tailscale` draws a tiny TS
+    up/down chip on the portrait second line (Dashboard glanceability).
+    """
     net = net or {}
     hdr = hdr or {}
     inset = PP_AVATAR_INSET
@@ -722,11 +752,23 @@ def draw_footer(disp, draw, W, H, page, net=None, hdr=None):
     idx = PAGES.index(page) + 1 if page in PAGES else 1
     pg = f"{PAGE_TITLES.get(page, 'Dashboard')} {idx}/{len(PAGES)}"
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
+    ts_on = bool(net.get("tailscale_ip"))
     if W >= H:
         top = H - FOOTER_H
         draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
         y = top + (FOOTER_H) / 2 + 1
-        draw.text((inset, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+        left_x = inset
+        if show_tailscale:
+            chip = "TS" if ts_on else "TS—"
+            chip_f = _font(disp, "ArialB.TTF", 11)
+            cw = int(chip_f.getlength(chip) + 10)
+            _rrect(draw, (inset, y - 8, inset + cw, y + 8), 5,
+                   fill=_c(disp, draw, "good" if ts_on else "bad"))
+            draw.text((inset + cw / 2, y), chip, font=chip_f,
+                      fill=(0, 0, 0), anchor="mm")
+            left_x = inset + cw + 8
+        if not hide_url:
+            draw.text((left_x, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
         right = f"{pg}    {stamp}"
         draw.text((W - inset, y), right, font=f, fill=dim, anchor="rm")
         return top
@@ -734,10 +776,20 @@ def draw_footer(disp, draw, W, H, page, net=None, hdr=None):
     top = H - fh
     draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
     y1, y2 = top + 11, top + 29
-    draw.text((inset, y1), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+    if not hide_url:
+        draw.text((inset, y1), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
     draw.text((W - inset, y1), stamp, font=f, fill=dim, anchor="rm")
+    left2 = inset
+    if show_tailscale:
+        chip = "TS" if ts_on else "TS—"
+        chip_f = _font(disp, "ArialB.TTF", 11)
+        cw = int(chip_f.getlength(chip) + 10)
+        _rrect(draw, (inset, y2 - 8, inset + cw, y2 + 8), 5,
+               fill=_c(disp, draw, "good" if ts_on else "bad"))
+        draw.text((inset + cw / 2, y2), chip, font=chip_f, fill=(0, 0, 0), anchor="mm")
+        left2 = inset + cw + 8
     ssid = hdr.get("ssid") or net.get("ssid") or ""
-    draw.text((inset, y2), clip_text(f, ssid, W // 2 - inset), font=f, fill=dim, anchor="lm")
+    draw.text((left2, y2), clip_text(f, ssid, W // 2 - left2), font=f, fill=dim, anchor="lm")
     draw.text((W - inset, y2), pg, font=f, fill=dim, anchor="rm")
     return top
 
@@ -851,9 +903,12 @@ def _chip_height(disp, label, max_w):
 CARD_FILL = (20, 22, 27)
 CARD_BORDER = (58, 64, 76)
 CARD_LABEL = (178, 184, 194)
-CARD_ZERO = (110, 116, 126)
+CARD_ZERO = (160, 166, 176)  # brighter for TN off-axis; was (110,116,126)
 CARD_PAD = 6
 CARD_RADIUS = 8
+
+
+_ICON_MASK_CACHE = {}
 
 
 def draw_icon(image, name, cx, cy, size, color, stroke=None):
@@ -863,70 +918,76 @@ def draw_icon(image, name, cx, cy, size, color, stroke=None):
     zombies skull, known stacked records, loot chest, attacks lightning bolt,
     coins coin, level star.
     """
-    ss = 4
-    S = size * ss
-    sw = max(1, int(round((stroke or max(1.5, size / 9.5)) * ss)))
-    mask = Image.new("L", (S, S), 0)
-    d = ImageDraw.Draw(mask)
-    m = sw // 2 + 1
-    P = lambda fx_, fy_: (int(S * fx_), int(S * fy_))
-    if name == "hosts":
-        d.rounded_rectangle((m, int(S * 0.10), S - m, int(S * 0.68)), radius=int(S * 0.08), outline=255, width=sw)
-        d.line((S // 2, int(S * 0.68), S // 2, int(S * 0.86)), fill=255, width=sw)
-        d.line((int(S * 0.28), int(S * 0.88), int(S * 0.72), int(S * 0.88)), fill=255, width=sw)
-    elif name == "ports":
-        x0, y0, x1, y1 = m, int(S * 0.16), S - m, int(S * 0.84)
-        d.rounded_rectangle((x0, y0, x1, y1), radius=int(S * 0.08), outline=255, width=sw)
-        d.rectangle((int(S * 0.36), y1 - int(S * 0.18), int(S * 0.64), y1), outline=255, width=sw)
-        for fx_ in (0.32, 0.5, 0.68):
-            x = int(S * fx_)
-            d.line((x, y0 + int(S * 0.14), x, y0 + int(S * 0.34)), fill=255, width=sw)
-    elif name == "vulns":
-        pts = [(S // 2, m + int(S * 0.04)), (S - m, S - m - int(S * 0.06)), (m, S - m - int(S * 0.06))]
-        d.line(pts + [pts[0]], fill=255, width=sw, joint="curve")
-        d.line((S // 2, int(S * 0.38), S // 2, int(S * 0.62)), fill=255, width=sw)
-        r = max(sw // 2 + 1, int(S * 0.045))
-        d.ellipse((S // 2 - r, int(S * 0.74) - r, S // 2 + r, int(S * 0.74) + r), fill=255)
-    elif name == "creds":
-        r = int(S * 0.27)
-        cxk, cyk = m + r, int(S * 0.42)
-        d.ellipse((cxk - r, cyk - r, cxk + r, cyk + r), outline=255, width=sw)
-        d.line((cxk + r, cyk, S - m, cyk), fill=255, width=sw)
-        d.line((int(S * 0.72), cyk, int(S * 0.72), cyk + int(S * 0.30)), fill=255, width=sw)
-        d.line((S - m - sw // 2, cyk, S - m - sw // 2, cyk + int(S * 0.22)), fill=255, width=sw)
-    elif name == "attacks":
-        pts = [(0.58, 0.06), (0.22, 0.56), (0.48, 0.56), (0.40, 0.94), (0.78, 0.42), (0.52, 0.42), (0.58, 0.06)]
-        d.line([P(x, y) for x, y in pts], fill=255, width=sw, joint="curve")
-    elif name == "zombies":
-        d.ellipse((m, m, S - m, int(S * 0.72)), outline=255, width=sw)
-        d.rectangle((int(S * 0.28), int(S * 0.64), int(S * 0.72), S - m), outline=255, width=sw)
-        for ex in (0.35, 0.65):
-            r = max(sw // 2 + 1, int(S * 0.075))
-            d.ellipse((int(S * ex) - r, int(S * 0.40) - r, int(S * ex) + r, int(S * 0.40) + r), fill=255)
-    elif name == "known":
-        for y in (0.22, 0.50, 0.78):
-            r = max(sw // 2 + 1, int(S * 0.055))
-            d.ellipse((int(S * 0.13) - r, int(S * y) - r, int(S * 0.13) + r, int(S * y) + r), fill=255)
-            d.line((int(S * 0.36), int(S * y), S - m, int(S * y)), fill=255, width=sw)
-    elif name == "loot":
-        d.rounded_rectangle((m, int(S * 0.22), S - m, int(S * 0.84)), radius=int(S * 0.10), outline=255, width=sw)
-        d.line((m, int(S * 0.46), S - m, int(S * 0.46)), fill=255, width=sw)
-        d.rectangle((int(S * 0.42), int(S * 0.38), int(S * 0.58), int(S * 0.58)), fill=255)
-    elif name == "coins":
-        d.ellipse((m, m, S - m, S - m), outline=255, width=sw)
-        r = int(S * 0.20)
-        d.ellipse((S // 2 - r, S // 2 - r, S // 2 + r, S // 2 + r), outline=255, width=max(1, sw * 2 // 3))
-    elif name == "level":
-        import math
-        pts = []
-        for k in range(10):
-            ang = -math.pi / 2 + k * math.pi / 5
-            rad = 0.48 if k % 2 == 0 else 0.20
-            pts.append((int(S * (0.5 + rad * math.cos(ang))), int(S * (0.54 + rad * math.sin(ang)))))
-        d.line(pts + [pts[0]], fill=255, width=sw, joint="curve")
-    else:
-        return
-    mask = mask.resize((size, size), Image.LANCZOS)
+    size = int(size)
+    cache_key = (name, size)
+    mask = _ICON_MASK_CACHE.get(cache_key)
+    if mask is None:
+
+        ss = 4
+        S = size * ss
+        sw = max(1, int(round((stroke or max(1.5, size / 9.5)) * ss)))
+        mask = Image.new("L", (S, S), 0)
+        d = ImageDraw.Draw(mask)
+        m = sw // 2 + 1
+        P = lambda fx_, fy_: (int(S * fx_), int(S * fy_))
+        if name == "hosts":
+            d.rounded_rectangle((m, int(S * 0.10), S - m, int(S * 0.68)), radius=int(S * 0.08), outline=255, width=sw)
+            d.line((S // 2, int(S * 0.68), S // 2, int(S * 0.86)), fill=255, width=sw)
+            d.line((int(S * 0.28), int(S * 0.88), int(S * 0.72), int(S * 0.88)), fill=255, width=sw)
+        elif name == "ports":
+            x0, y0, x1, y1 = m, int(S * 0.16), S - m, int(S * 0.84)
+            d.rounded_rectangle((x0, y0, x1, y1), radius=int(S * 0.08), outline=255, width=sw)
+            d.rectangle((int(S * 0.36), y1 - int(S * 0.18), int(S * 0.64), y1), outline=255, width=sw)
+            for fx_ in (0.32, 0.5, 0.68):
+                x = int(S * fx_)
+                d.line((x, y0 + int(S * 0.14), x, y0 + int(S * 0.34)), fill=255, width=sw)
+        elif name == "vulns":
+            pts = [(S // 2, m + int(S * 0.04)), (S - m, S - m - int(S * 0.06)), (m, S - m - int(S * 0.06))]
+            d.line(pts + [pts[0]], fill=255, width=sw, joint="curve")
+            d.line((S // 2, int(S * 0.38), S // 2, int(S * 0.62)), fill=255, width=sw)
+            r = max(sw // 2 + 1, int(S * 0.045))
+            d.ellipse((S // 2 - r, int(S * 0.74) - r, S // 2 + r, int(S * 0.74) + r), fill=255)
+        elif name == "creds":
+            r = int(S * 0.27)
+            cxk, cyk = m + r, int(S * 0.42)
+            d.ellipse((cxk - r, cyk - r, cxk + r, cyk + r), outline=255, width=sw)
+            d.line((cxk + r, cyk, S - m, cyk), fill=255, width=sw)
+            d.line((int(S * 0.72), cyk, int(S * 0.72), cyk + int(S * 0.30)), fill=255, width=sw)
+            d.line((S - m - sw // 2, cyk, S - m - sw // 2, cyk + int(S * 0.22)), fill=255, width=sw)
+        elif name == "attacks":
+            pts = [(0.58, 0.06), (0.22, 0.56), (0.48, 0.56), (0.40, 0.94), (0.78, 0.42), (0.52, 0.42), (0.58, 0.06)]
+            d.line([P(x, y) for x, y in pts], fill=255, width=sw, joint="curve")
+        elif name == "zombies":
+            d.ellipse((m, m, S - m, int(S * 0.72)), outline=255, width=sw)
+            d.rectangle((int(S * 0.28), int(S * 0.64), int(S * 0.72), S - m), outline=255, width=sw)
+            for ex in (0.35, 0.65):
+                r = max(sw // 2 + 1, int(S * 0.075))
+                d.ellipse((int(S * ex) - r, int(S * 0.40) - r, int(S * ex) + r, int(S * 0.40) + r), fill=255)
+        elif name == "known":
+            for y in (0.22, 0.50, 0.78):
+                r = max(sw // 2 + 1, int(S * 0.055))
+                d.ellipse((int(S * 0.13) - r, int(S * y) - r, int(S * 0.13) + r, int(S * y) + r), fill=255)
+                d.line((int(S * 0.36), int(S * y), S - m, int(S * y)), fill=255, width=sw)
+        elif name == "loot":
+            d.rounded_rectangle((m, int(S * 0.22), S - m, int(S * 0.84)), radius=int(S * 0.10), outline=255, width=sw)
+            d.line((m, int(S * 0.46), S - m, int(S * 0.46)), fill=255, width=sw)
+            d.rectangle((int(S * 0.42), int(S * 0.38), int(S * 0.58), int(S * 0.58)), fill=255)
+        elif name == "coins":
+            d.ellipse((m, m, S - m, S - m), outline=255, width=sw)
+            r = int(S * 0.20)
+            d.ellipse((S // 2 - r, S // 2 - r, S // 2 + r, S // 2 + r), outline=255, width=max(1, sw * 2 // 3))
+        elif name == "level":
+            import math
+            pts = []
+            for k in range(10):
+                ang = -math.pi / 2 + k * math.pi / 5
+                rad = 0.48 if k % 2 == 0 else 0.20
+                pts.append((int(S * (0.5 + rad * math.cos(ang))), int(S * (0.54 + rad * math.sin(ang)))))
+            d.line(pts + [pts[0]], fill=255, width=sw, joint="curve")
+        else:
+            return
+        mask = mask.resize((size, size), Image.LANCZOS)
+        _ICON_MASK_CACHE[cache_key] = mask
     x0, y0 = int(round(cx - size / 2)), int(round(cy - size / 2))
     if image.mode == "RGB":
         image.paste(color, (x0, y0), mask)
@@ -1082,7 +1143,7 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
     draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
     hdr, net = _hdr(facts_cache), _net(facts_cache)
     header_h = draw_header(disp, image, draw, W, hdr=hdr, show_badge=False)
-    footer_top = draw_footer(disp, draw, W, H, PAGE_DASHBOARD, net, hdr)
+    footer_top = draw_footer(disp, draw, W, H, PAGE_DASHBOARD, net, hdr, show_tailscale=True)
     body_top = header_h + 7
     body_bot = footer_top - 7
     label, tint = describe_status_chip(_status(sd))
@@ -1176,28 +1237,81 @@ def _draw_bar(disp, draw, box, frac, tint):
 
 
 def render_network(disp, image, draw, W, H, facts=None, hdr=None):
+    """Network page: hero URL, Tailscale pill, LAN/TS/gateway/DNS, interfaces.
+
+    Portrait fills the former dead zone with glanceable status cards. Landscape
+    always uses a 2-column interface list.
+    """
     facts = facts or {}
+    hdr = hdr or {}
     inset = PP_AVATAR_INSET
     draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
     header_h = draw_header(disp, image, draw, W, subtitle="NETWORK", hdr=hdr)
-    footer_top = draw_footer(disp, draw, W, H, PAGE_NETWORK, facts, hdr)
+    # Body already shows the URL — hide the duplicate in the footer.
+    footer_top = draw_footer(disp, draw, W, H, PAGE_NETWORK, facts, hdr, hide_url=True)
     label_f = _font(disp, "Arial.ttf", 13)
     value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
-    big_f = _font(disp, "ArialB.TTF", 24)
+    big_f = _font(disp, "ArialB.TTF", 22 if W < H else 24)
     y = header_h + 8
     ip = facts.get("lan_ip") or "no address"
     draw.text((inset, y), "Dashboard", font=label_f, fill=_c(disp, draw, "dim"))
     draw.text((inset, y + 15), clip_text(big_f, f"http://{ip}:8000", W - 2 * inset),
               font=big_f, fill=_c(disp, draw, "b5"))
-    y += 48
+    y += 44
+
+    ts_ip = facts.get("tailscale_ip") or ""
+    ts_on = bool(ts_ip)
+    # Prominent Tailscale UP/DOWN pill
+    pill_f = _font(disp, "ArialB.TTF", 14)
+    pill = "Tailscale  UP" if ts_on else "Tailscale  DOWN"
+    pill_w = int(pill_f.getlength(pill) + 20)
+    pill_h = 26
+    _rrect(draw, (inset, y, inset + pill_w, y + pill_h), 8,
+           fill=_c(disp, draw, "good" if ts_on else "bad"))
+    draw.text((inset + pill_w / 2, y + pill_h / 2), pill, font=pill_f,
+              fill=(0, 0, 0), anchor="mm")
+    # Wi-Fi dBm next to the pill when known
+    dbm = hdr.get("dbm")
+    if dbm is not None:
+        dbm_txt = f"{int(dbm)} dBm"
+        draw.text((inset + pill_w + 12, y + pill_h / 2), dbm_txt, font=value_f,
+                  fill=_c(disp, draw, "wifi"), anchor="lm")
+    y += pill_h + 10
+
+    # LAN vs Tailscale side-by-side cards (portrait), or compact rows (landscape)
     ssid = facts.get("ssid") or "not on Wi-Fi"
-    rows = [
-        ("Wi-Fi", ssid, "good" if facts.get("ssid") else "warn"),
-        ("Tailscale", facts.get("tailscale_ip") or "off", "b6" if facts.get("tailscale_ip") else "dim"),
-        ("Gateway", facts.get("gateway") or "none", "ink"),
-        ("Host", facts.get("hostname") or "?", "ink"),
-    ]
-    y = _draw_rows(disp, draw, rows, inset, W - inset, y, 23, 92, label_f, value_f)
+    dns = facts.get("dns") or []
+    dns_txt = ", ".join(dns[:2]) if dns else "—"
+    if W < H:
+        card_gap = 6
+        card_w = ((W - 2 * inset) - card_gap) // 2
+        card_h = 52
+        for i, (title, val, tint) in enumerate((
+            ("LAN", facts.get("lan_ip") or "—", "b5"),
+            ("Tailscale", ts_ip or "off", "b6" if ts_on else "dim"),
+        )):
+            x0 = inset + i * (card_w + card_gap)
+            _rrect(draw, (x0, y, x0 + card_w, y + card_h), 8,
+                   fill=CARD_FILL, outline=CARD_BORDER, width=1)
+            draw.text((x0 + 8, y + 6), title, font=label_f, fill=_c(disp, draw, "dim"))
+            draw.text((x0 + 8, y + 26), clip_text(value_f, val, card_w - 16),
+                      font=value_f, fill=_c(disp, draw, tint))
+        y += card_h + 8
+        rows = [
+            ("Wi-Fi", ssid, "good" if facts.get("ssid") else "warn"),
+            ("Host", facts.get("hostname") or "?", "ink"),
+        ]
+        y = _draw_rows(disp, draw, rows, inset, W - inset, y, 22, 78, label_f, value_f)
+    else:
+        rows = [
+            ("Wi-Fi", ssid, "good" if facts.get("ssid") else "warn"),
+            ("Tailscale", ts_ip or "off", "b6" if ts_on else "dim"),
+            ("Gateway", facts.get("gateway") or "none", "ink"),
+            ("DNS", dns_txt, "ink"),
+            ("Host", facts.get("hostname") or "?", "ink"),
+        ]
+        y = _draw_rows(disp, draw, rows, inset, W - inset, y, 22, 92, label_f, value_f)
+
     y += 2
     draw.line((inset, y, W - inset, y), fill=_c(disp, draw, "frame"))
     y += 5
@@ -1205,20 +1319,56 @@ def render_network(disp, image, draw, W, H, facts=None, hdr=None):
     y += 17
     if_f = _font(disp, "DejaVuSansMono.ttf", 13)
     ifaces = sorted(facts.get("interfaces") or [], key=lambda i: (not i.get("ip"), i.get("name", "")))
-    max_rows = max(1, (footer_top - 4 - y) // 17)
-    cols = 2 if W >= H and len(ifaces) > max_rows else 1
+    # Landscape: always 2 columns. Portrait: 2 columns when it helps fill height.
+    cols = 2 if W >= H else 1
+    room = max(40, footer_top - 8 - y)
+    # In portrait, reserve space for a bottom gateway/DNS card strip.
+    bottom_cards_h = 58 if W < H else 0
+    list_room = max(34, room - bottom_cards_h)
+    n_if = max(1, len(ifaces))
+    row_h = 17
+    if W < H and n_if * row_h < list_room - 8:
+        row_h = max(17, min(28, list_room // n_if))
+    max_rows = max(1, list_room // row_h)
+    if W < H and n_if > max_rows:
+        cols = 2
+        max_rows = max(1, (n_if + 1) // 2)
+        row_h = max(17, min(28, list_room // max_rows))
     col_w = (W - 2 * inset) // cols
     for n, i in enumerate(ifaces[: max_rows * cols]):
         cx = inset + (n // max_rows) * col_w
-        cy = y + (n % max_rows) * 17
+        cy = y + (n % max_rows) * row_h
         up = str(i.get("state", "")).upper() == "UP"
-        draw.ellipse((cx, cy + 4, cx + 8, cy + 12), fill=_c(disp, draw, "good" if up else "dim"))
+        cy_dot = cy + max(4, (row_h - 8) // 2)
+        draw.ellipse((cx, cy_dot, cx + 8, cy_dot + 8), fill=_c(disp, draw, "good" if up else "dim"))
         txt = f"{i.get('name', '?'):<10} {i.get('ip') or '-'}"
-        draw.text((cx + 14, cy), clip_text(if_f, txt, col_w - 18), font=if_f,
+        draw.text((cx + 14, cy + (row_h - 13) // 2), clip_text(if_f, txt, col_w - 18), font=if_f,
                   fill=_c(disp, draw, "ink" if up else "dim"))
+    y += max_rows * row_h + 6
+
+    if W < H and y + 40 < footer_top:
+        # Bottom glanceable cards: Gateway + DNS fill the former dead zone.
+        card_gap = 6
+        card_w = ((W - 2 * inset) - card_gap) // 2
+        card_h = min(52, footer_top - y - 4)
+        if card_h >= 40:
+            for i, (title, val, tint) in enumerate((
+                ("Gateway", facts.get("gateway") or "none", "ink"),
+                ("DNS", dns_txt, "teal"),
+            )):
+                x0 = inset + i * (card_w + card_gap)
+                _rrect(draw, (x0, y, x0 + card_w, y + card_h), 8,
+                       fill=CARD_FILL, outline=CARD_BORDER, width=1)
+                draw.text((x0 + 8, y + 6), title, font=label_f, fill=_c(disp, draw, "dim"))
+                draw.text((x0 + 8, y + card_h // 2 + 2), clip_text(value_f, val, card_w - 16),
+                          font=value_f, fill=_c(disp, draw, tint))
 
 
 def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
+    """System page: meters + free RAM/disk, throttle, ragnar.service health.
+
+    Portrait scales meter spacing to fill the former dead zone.
+    """
     facts = facts or {}
     inset = PP_AVATAR_INSET
     draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
@@ -1231,7 +1381,9 @@ def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
     load = facts.get("load") or (0.0, 0.0, 0.0)
     cpus = max(1, int(facts.get("cpus") or 1))
     mem_used, mem_total = facts.get("mem_used", 0), facts.get("mem_total", 0)
+    mem_avail = facts.get("mem_avail", max(0, mem_total - mem_used))
     disk_used, disk_total = facts.get("disk_used", 0), facts.get("disk_total", 0)
+    disk_free = facts.get("disk_free", max(0, disk_total - disk_used))
     meters = [
         ("CPU temp", f"{temp:.0f}°C" if temp is not None else "?",
          (temp or 0) / 85.0, "bad" if (temp or 0) >= 75 else "warn" if (temp or 0) >= 65 else "good"),
@@ -1243,21 +1395,82 @@ def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
          (disk_used / disk_total) if disk_total else 0, "warn" if disk_total and disk_used / disk_total > 0.85 else "b5"),
     ]
     label_w = 92
-    step = 41 if W >= H else 52
-    for label, text, frac, tint in meters:
+    # Scale step so meters + status block fill down to the footer (portrait especially).
+    status_block_h = 110 if W < H else 70
+    avail = max(160, footer_top - y - status_block_h)
+    step = max(36, min(56 if W < H else 44, avail // max(1, len(meters))))
+    for label, text_v, frac, tint in meters:
         draw.text((inset, y), label, font=label_f, fill=_c(disp, draw, "dim"))
-        draw.text((inset + label_w, y - 2), clip_text(value_f, text, W - 2 * inset - label_w),
+        draw.text((inset + label_w, y - 2), clip_text(value_f, text_v, W - 2 * inset - label_w),
                   font=value_f, fill=_c(disp, draw, "ink"))
-        _draw_bar(disp, draw, (inset, y + 20, W - inset, y + 32), frac, tint)
+        bar_h = 12 if step >= 48 else 10
+        _draw_bar(disp, draw, (inset, y + 18, W - inset, y + 18 + bar_h), frac, tint)
         y += step
-    y += 0
+
     draw.line((inset, y, W - inset, y), fill=_c(disp, draw, "frame"))
-    y += 7
+    y += 8
+    throttled = bool(facts.get("throttled"))
+    throttled_hist = bool(facts.get("throttled_hist"))
+    if throttled:
+        th_label, th_tint = "NOW", "bad"
+    elif throttled_hist:
+        th_label, th_tint = "earlier", "warn"
+    else:
+        th_label, th_tint = "ok", "good"
+    svc = str(facts.get("ragnar_service") or "?")
+    svc_tint = "good" if svc == "active" else ("warn" if svc in ("activating", "reloading") else "bad")
     rows = [
+        ("Free RAM", fmt_bytes(mem_avail), "teal"),
+        ("Disk free", fmt_bytes(disk_free), "teal"),
+        ("Throttle", th_label, th_tint),
+        ("Service", svc, svc_tint),
         ("Uptime", fmt_duration(facts.get("uptime_s")), "ink"),
         ("Ragnar", str(facts.get("version") or "?"), "title"),
     ]
-    _draw_rows(disp, draw, rows, inset, W - inset, y, 23, label_w, label_f, value_f)
+    row_h = 22 if W < H else 20
+    # If still short of the footer, pad row height a little.
+    room = footer_top - 6 - y
+    if len(rows) * row_h < room - 8 and W < H:
+        row_h = max(row_h, min(28, room // len(rows)))
+    _draw_rows(disp, draw, rows, inset, W - inset, y, row_h, label_w, label_f, value_f)
+
+
+
+
+def paint_key(disp, page, W, H, facts_cache=None):
+    """Compact fingerprint of what the glass would show this frame.
+
+    Used by the fb0 path to skip Pillow re-render + blit when nothing changed.
+    Includes minute-of-day so the footer clock still advances.
+    """
+    sd = disp.shared_data
+    hdr = _hdr(facts_cache) or {}
+    net = _net(facts_cache) or {}
+    sysf = (facts_cache.get("system") if facts_cache else {}) or {}
+    tiles = tuple(short_stat(getattr(sd, k, 0)) for k, *_ in TILES)
+    status = str(_status(sd) or "")
+    manual = bool(getattr(sd, "manual_mode", False))
+    says = str(getattr(sd, "ragnarsays", "") or "")[:80]
+    now = _local_now()
+    minute = now.strftime("%Y%m%d%H%M")
+    # Round noisy metrics so 52.1 vs 52.4 does not thrash the key.
+    temp = sysf.get("cpu_temp_c")
+    temp_r = None if temp is None else round(float(temp))
+    load = sysf.get("load") or (0.0, 0.0, 0.0)
+    load_r = tuple(round(float(x), 1) for x in load[:3])
+    mem_r = int((sysf.get("mem_used") or 0) // (16 * 1024 * 1024))  # 16 MiB buckets
+    disk_r = int((sysf.get("disk_used") or 0) // (256 * 1024 * 1024))
+    return (
+        page, int(W), int(H), tiles, status, manual, says, minute,
+        hdr.get("ssid") or "", hdr.get("dbm"), hdr.get("battery_pct"), hdr.get("charging"),
+        net.get("lan_ip") or "", net.get("tailscale_ip") or "", net.get("gateway") or "",
+        tuple(net.get("dns") or ()),
+        tuple((i.get("name"), i.get("ip"), i.get("state")) for i in (net.get("interfaces") or [])),
+        temp_r, load_r, mem_r, disk_r,
+        sysf.get("throttled"), sysf.get("throttled_hist"),
+        sysf.get("ragnar_service"), sysf.get("version"),
+        int(sysf.get("uptime_s") or 0) // 60,  # minute buckets
+    )
 
 
 def render_page(disp, page, image, draw, W, H, facts_cache=None):
@@ -1487,6 +1700,7 @@ SAMPLE_NETWORK = {
     "lan_ip": "192.168.1.50",
     "gateway": "192.168.1.1",
     "tailscale_ip": "100.64.0.10",
+    "dns": ["1.1.1.1", "8.8.8.8"],
     "interfaces": [
         {"name": "wlan0", "ip": "192.168.1.50", "prefix": 24, "state": "UP"},
         {"name": "tailscale0", "ip": "100.64.0.10", "prefix": 32, "state": "UP"},
@@ -1496,7 +1710,9 @@ SAMPLE_NETWORK = {
 }
 SAMPLE_SYSTEM = {
     "cpu_temp_c": 52.1, "load": (0.42, 0.61, 0.55), "cpus": 4,
-    "mem_used": 1_350_000_000, "mem_total": 3_900_000_000,
-    "disk_used": 21_400_000_000, "disk_total": 58_000_000_000,
+    "mem_used": 1_350_000_000, "mem_total": 3_900_000_000, "mem_avail": 2_550_000_000,
+    "disk_used": 21_400_000_000, "disk_total": 58_000_000_000, "disk_free": 36_600_000_000,
     "uptime_s": 4 * 3600 + 12 * 60, "version": "299fd4c",
+    "throttled": False, "throttled_hist": False, "throttled_bits": 0,
+    "ragnar_service": "active",
 }

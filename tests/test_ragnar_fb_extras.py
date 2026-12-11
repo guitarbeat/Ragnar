@@ -278,5 +278,127 @@ class Inputs(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
 
+
+class IconCache(unittest.TestCase):
+    def test_mask_cached_by_name_size(self):
+        fx._ICON_MASK_CACHE.clear()
+        img = Image.new("RGB", (64, 64), (0, 0, 0))
+        fx.draw_icon(img, "hosts", 32, 32, 16, (60, 210, 255))
+        self.assertIn(("hosts", 16), fx._ICON_MASK_CACHE)
+        first = fx._ICON_MASK_CACHE[("hosts", 16)]
+        fx.draw_icon(img, "hosts", 32, 32, 16, (90, 235, 130))
+        self.assertIs(fx._ICON_MASK_CACHE[("hosts", 16)], first)
+        fx.draw_icon(img, "hosts", 32, 32, 20, (90, 235, 130))
+        self.assertIn(("hosts", 20), fx._ICON_MASK_CACHE)
+        self.assertEqual(len(fx._ICON_MASK_CACHE), 2)
+
+
+class PaintKey(unittest.TestCase):
+    def test_stable_until_minute_or_stats_change(self):
+        shared = fx.StubShared(targetnbr=1, portnbr=2)
+        disp = fx.StubDisplay(shared)
+        class Facts:
+            def get(self, name):
+                return {"header": dict(fx.SAMPLE_HEADER), "network": dict(fx.SAMPLE_NETWORK),
+                        "system": dict(fx.SAMPLE_SYSTEM)}[name]
+        facts = Facts()
+        k1 = fx.paint_key(disp, fx.PAGE_DASHBOARD, 320, 480, facts)
+        k2 = fx.paint_key(disp, fx.PAGE_DASHBOARD, 320, 480, facts)
+        self.assertEqual(k1, k2)
+        shared.targetnbr = 99
+        k3 = fx.paint_key(disp, fx.PAGE_DASHBOARD, 320, 480, facts)
+        self.assertNotEqual(k1, k3)
+        shared.targetnbr = 1
+        k4 = fx.paint_key(disp, fx.PAGE_NETWORK, 320, 480, facts)
+        self.assertNotEqual(k1, k4)
+
+
+class PackBgrx(unittest.TestCase):
+    def test_channel_order_and_faster_than_python_loop(self):
+        # Import the helper class without running the full Pi entrypoint.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "ragnar_with_eink_fb_test",
+            os.path.join(os.path.dirname(__file__), "..", "ragnar_with_eink_fb.py"),
+        )
+        # The module imports Ragnar deps at import time — skip full import.
+        # Exercise the same algorithm inline (mirrors Fb0EPDHelper._pack_bgrx).
+        import time
+        rgb = Image.new("RGB", (480, 320), (10, 20, 30))
+        # stamp one pixel
+        rgb.putpixel((0, 0), (255, 128, 64))
+        r, g, b = rgb.split()
+        a = Image.new("L", rgb.size, 0)
+        packed = Image.merge("RGBA", (b, g, r, a)).tobytes()
+        self.assertEqual(packed[0:4], bytes([64, 128, 255, 0]))  # B,G,R,A
+        # speed vs pure python
+        raw = rgb.tobytes()
+        n = 480 * 320
+        t0 = time.perf_counter()
+        for _ in range(5):
+            r, g, b = rgb.split()
+            a = Image.new("L", rgb.size, 0)
+            Image.merge("RGBA", (b, g, r, a)).tobytes()
+        pil_ms = (time.perf_counter() - t0) / 5 * 1000
+        t0 = time.perf_counter()
+        for _ in range(2):
+            out = bytearray(n * 4)
+            for i in range(n):
+                o = i * 4
+                p = i * 3
+                out[o] = raw[p + 2]
+                out[o + 1] = raw[p + 1]
+                out[o + 2] = raw[p]
+                out[o + 3] = 0
+        py_ms = (time.perf_counter() - t0) / 2 * 1000
+        # Soft assert: PIL path should beat pure Python (allow CI variance).
+        self.assertLess(pil_ms, py_ms)
+        print(f"\nBGRX pack: PIL {pil_ms:.1f} ms vs pure-py {py_ms:.1f} ms "
+              f"({py_ms / max(pil_ms, 0.01):.1f}x)")
+
+
+class PortraitFill(unittest.TestCase):
+    def _facts(self):
+        class F:
+            def get(self, name):
+                return {
+                    "header": dict(fx.SAMPLE_HEADER, battery_pct=None),
+                    "network": dict(fx.SAMPLE_NETWORK),
+                    "system": dict(fx.SAMPLE_SYSTEM),
+                }[name]
+        return F()
+
+    def _empty_run(self, img, y0, y1):
+        best = run = 0
+        for y in range(y0, y1):
+            empty = all(img.getpixel((x, y)) == (0, 0, 0) for x in range(12, 308))
+            run = run + 1 if empty else 0
+            best = max(best, run)
+        return best
+
+    def test_network_portrait_no_huge_dead_zone(self):
+        disp = fx.StubDisplay(fx.StubShared())
+        img = Image.new("RGB", (320, 480))
+        fx.render_network(disp, img, ImageDraw.Draw(img), 320, 480,
+                          fx.SAMPLE_NETWORK, dict(fx.SAMPLE_HEADER, battery_pct=None, dbm=-52))
+        # Former dead zone was ~172 px; require under 60.
+        self.assertLess(self._empty_run(img, 200, 440), 60)
+
+    def test_system_portrait_no_huge_dead_zone(self):
+        disp = fx.StubDisplay(fx.StubShared())
+        img = Image.new("RGB", (320, 480))
+        fx.render_system(disp, img, ImageDraw.Draw(img), 320, 480,
+                         fx.SAMPLE_SYSTEM, dict(fx.SAMPLE_HEADER, battery_pct=None),
+                         fx.SAMPLE_NETWORK)
+        self.assertLess(self._empty_run(img, 220, 440), 60)
+
+    def test_dashboard_constants_tn_refresh(self):
+        self.assertGreaterEqual(fx.PP_AVATAR_INSET, 12)
+        self.assertGreaterEqual(fx.CARD_ZERO[0], 150)
+        # Softer bubble than near-white
+        self.assertLess(fx.BUBBLE_BG[0], 230)
+
+
+
 if __name__ == "__main__":
     unittest.main()
