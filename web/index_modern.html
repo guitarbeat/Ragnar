@@ -5432,9 +5432,39 @@
                     </div>
                 </div>
 
+                <!-- Hak5 payload library: nested payloads/library/<cat>/<name>/payload.txt.
+                     Kept separate from the flat Payload Library above because the clone is
+                     ~260 payloads and needs its own search + category filter. -->
+                <div class="mt-4 bg-slate-900/40 border border-slate-700 rounded p-3">
+                    <div class="flex items-center justify-between mb-2">
+                        <span class="text-xs uppercase tracking-wide text-gray-400">Hak5 Payload Library</span>
+                        <span id="rubber-ducky-hak5-count" class="text-[11px] text-gray-500"></span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2 mb-2">
+                        <input id="rubber-ducky-hak5-search" type="search" placeholder="Search name or description…"
+                               oninput="rubberDuckyHak5Render()"
+                               class="flex-1 min-w-[10rem] bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs focus:outline-none focus:border-yellow-400">
+                        <select id="rubber-ducky-hak5-category" onchange="rubberDuckyHak5Render()"
+                                class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs focus:outline-none focus:border-yellow-400">
+                            <option value="">All categories</option>
+                        </select>
+                        <button onclick="rubberDuckyLoadHak5(true)" class="text-xs bg-slate-700 hover:bg-slate-600 text-white px-2 py-1 rounded" title="Refresh the Hak5 library">↺</button>
+                    </div>
+                    <div id="rubber-ducky-hak5" class="space-y-2 max-h-64 overflow-y-auto text-xs">
+                        <p class="text-gray-500">Loading…</p>
+                    </div>
+                    <p class="text-[11px] text-gray-500 mt-2">
+                        From the cloned <span class="text-gray-400">hak5/usbrubberducky-payloads</span> library. Install copies one payload into
+                        <code class="bg-slate-800 px-1 rounded">files/rubber-ducky/</code> as <code class="bg-slate-800 px-1 rounded">hak5_&lt;name&gt;.ducky</code>.
+                        Payloads badged <span class="text-amber-300">3.0</span> use DuckyScript 3.0 control flow that this executor does not implement yet,
+                        so they install but will not run.
+                    </p>
+                </div>
+
                 <p class="text-xs text-gray-500 mt-4">
                     💾 <strong>Upload scripts:</strong> Use the Files tab to upload .ducky or .txt scripts to <code class="bg-slate-800 px-1 rounded">files/rubber-ducky/</code> (ships with a safe <code class="bg-slate-800 px-1 rounded">demo_hello.ducky</code> you can run to validate the setup).
                     <strong>Formats:</strong> Official Ducky syntax (.ducky) or plain text instructions (type:, press:, wait:, key:).
+                    Ducky support covers 1.0 plus the 3.0 subset <code class="bg-slate-800 px-1 rounded">STRINGLN</code>, <code class="bg-slate-800 px-1 rounded">DEFAULT_DELAY</code>, <code class="bg-slate-800 px-1 rounded">REM_BLOCK … END_REM</code>, <code class="bg-slate-800 px-1 rounded">STRINGLN_BLOCK … END_STRINGLN</code>, <code class="bg-slate-800 px-1 rounded">DEFINE</code> constants and <code class="bg-slate-800 px-1 rounded">CTRL-ALT t</code> style combos; <code class="bg-slate-800 px-1 rounded">IF</code>/<code class="bg-slate-800 px-1 rounded">VAR</code>/<code class="bg-slate-800 px-1 rounded">WHILE</code>/<code class="bg-slate-800 px-1 rounded">FUNCTION</code> are not implemented and fail with parse errors instead of half-running.
                     <strong>Target:</strong> the device dropdown lists the Pi's USB keyboard gadget (<code class="bg-slate-800 px-1 rounded">/dev/hidg0</code>); plug the Pi into the host you are testing.
                 </p>
             </div>

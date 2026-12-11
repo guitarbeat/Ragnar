@@ -8,6 +8,7 @@ Only use on systems you own or have explicit permission to test.
 """
 
 import os
+import re
 import json
 import time
 import logging
@@ -34,6 +35,20 @@ HID_KEYCODES = {
     'F11': 0x44, 'F12': 0x45,
     'UP': 0x52, 'DOWN': 0x51, 'LEFT': 0x50, 'RIGHT': 0x4F,
     'HOME': 0x4A, 'END': 0x4D, 'DELETE': 0x4C, 'INSERT': 0x49,
+    'PAGEUP': 0x4B, 'PAGEDOWN': 0x4E, 'CAPSLOCK': 0x39, 'NUMLOCK': 0x53,
+    'SCROLLLOCK': 0x47, 'PRINTSCREEN': 0x46, 'PAUSE': 0x48, 'APP': 0x65,
+}
+
+# DuckyScript 3.0 key names that are spelled differently from the USB name, or
+# that are the same key under a second name. Mapped to the HID_KEYCODES key.
+KEY_ALIASES = {
+    'ESC': 'ESCAPE',
+    'RETURN': 'ENTER',
+    'DOWNARROW': 'DOWN',
+    'UPARROW': 'UP',
+    'LEFTARROW': 'LEFT',
+    'RIGHTARROW': 'RIGHT',
+    'MENU': 'APP', 'APPLICATION': 'APP', 'CONTEXTMENU': 'APP',
 }
 
 # Modifier key mappings
@@ -89,35 +104,93 @@ def resolve_char(char: str) -> Tuple[Optional[int], int]:
     return None, 0
 
 
+def _skip_until(lines: List[str], start: int, terminators: Tuple[str, ...]) -> int:
+    """Return the index just past the first terminator line at/after ``start``.
+
+    A missing terminator consumes the rest of the file, which is what the Hak5
+    compiler does for an unterminated block: the block extends to EOF.
+    """
+    i = start
+    while i < len(lines):
+        head = lines[i].strip().split(None, 1)[0].upper() if lines[i].strip() else ''
+        i += 1
+        if head in terminators:
+            return i
+    return i
+
+
+def _take_until(lines: List[str], start: int,
+                terminators: Tuple[str, ...]) -> Tuple[List[str], int]:
+    """Like :func:`_skip_until`, but returns the block's lines instead."""
+    block: List[str] = []
+    i = start
+    while i < len(lines):
+        stripped = lines[i].strip()
+        head = stripped.split(None, 1)[0].upper() if stripped else ''
+        i += 1
+        if head in terminators:
+            return block, i
+        block.append(lines[i - 1])
+    return block, i
+
+
+def _substitute_defines(line: str, defines: Dict[str, str]) -> str:
+    """Textually expand ``DEFINE`` constants, the way the Hak5 compiler does.
+
+    Longest names are replaced first so ``#FULL-PATH`` is not clipped by a
+    shorter ``#FULL``, and matches must sit on word boundaries so a constant
+    called ``SET`` cannot rewrite the word ``SETTINGS``.
+    """
+    for name in sorted(defines, key=len, reverse=True):
+        pattern = re.compile(
+            r'(?<![A-Za-z0-9_-])' + re.escape(name) + r'(?![A-Za-z0-9_-])')
+        line = pattern.sub(lambda _m, v=defines[name]: v, line)
+    return line
+
+
 class RubberDuckyScript:
     """Parser and executor for Rubber Ducky scripts"""
-
     def __init__(self):
         self.commands = []
         self.errors = []
+        # DuckyScript's DEFAULT_DELAY: milliseconds inserted between commands
+        # when a payload does not specify its own DELAY after each step.
+        self.default_delay = None
 
     def parse_ducky_format(self, content: str) -> bool:
-        """Parse official Rubber Ducky .ducky syntax
+        """Parse official Rubber Ducky .ducky syntax (1.0 and the 3.0 subset).
 
         Supports:
-        - DELAY <milliseconds>
-        - STRING <text>
-        - ENTER / SPACE / TAB / etc.
-        - Modifiers: CTRL, SHIFT, ALT, GUI
-        - REM / leading-# comment lines
+        - DELAY <milliseconds>, DEFAULT_DELAY <milliseconds>
+        - STRING <text>, STRINGLN <text> (types the text, then ENTER)
+        - STRING_BLOCK / STRINGLN_BLOCK ... END_STRING / END_STRINGLN
+        - ENTER / SPACE / TAB / arrows / CAPSLOCK / etc.
+        - Modifiers: CTRL, SHIFT, ALT, GUI, and hyphenated combos (CTRL-ALT t)
+        - REM / leading-# comments, REM_BLOCK ... END_REM
+        - DEFINE <name> <value> — substituted textually, `#NAME` form included
+        - ATTACKMODE (declares a gadget mode; Ragnar's gadget is fixed → no-op)
+        - EXTENSION ... END_EXTENSION (a declaration block, skipped at runtime)
         """
-        lines = content.strip().split('\n')
-        line_num = 0
+        lines = content.lstrip('\ufeff').splitlines()
+        defines = self._collect_defines(lines)
 
-        for line_num, line in enumerate(lines, 1):
-            line = line.strip()
+        i = 0
+        total = len(lines)
+        while i < total:
+            line_num = i + 1
+            line = lines[i].strip()
+            i += 1
+
             if not line:
                 continue
 
-            # Comment lines only: a leading '#' or a REM directive. Inline '#'
-            # is left intact — it is a legal character inside a STRING payload.
+            # Comment lines: a leading '#' or a REM directive. Inline '#' is
+            # left intact — it is a legal character inside a STRING payload.
             if line.startswith('#'):
                 continue
+
+            if defines:
+                line = _substitute_defines(line, defines)
 
             parts = line.split(None, 1)
             command = parts[0].upper()
@@ -126,24 +199,59 @@ class RubberDuckyScript:
             if command == 'REM':
                 continue
 
+            # Block constructs: consume up to the matching terminator line.
+            if command in ('REM_BLOCK', 'REM_BLOCK_DOCUMENTATION'):
+                i = _skip_until(lines, i, ('END_REM',))
+                continue
+            if command == 'EXTENSION':
+                i = _skip_until(lines, i, ('END_EXTENSION',))
+                continue
+            if command in ('STRING_BLOCK', 'STRINGLN_BLOCK'):
+                terms = ('END_STRINGLN',) if command == 'STRINGLN_BLOCK' else ('END_STRING',)
+                block, i = _take_until(lines, i, terms)
+                tail = command == 'STRINGLN_BLOCK'
+                for bline in block:
+                    if bline.strip():
+                        self._append_string(bline.rstrip(), line_num)
+                        if tail:
+                            self.commands.append({'type': 'key', 'key': 'ENTER'})
+                continue
+
             try:
                 if command == 'DELAY':
-                    if not arg or not arg.isdigit():
+                    if not arg or not arg.strip().isdigit():
                         self.errors.append(f"Line {line_num}: DELAY requires milliseconds")
                         continue
                     self.commands.append({
                         'type': 'delay',
-                        'ms': int(arg)
+                        'ms': int(arg.strip())
                     })
 
-                elif command == 'STRING':
-                    if not arg:
-                        self.errors.append(f"Line {line_num}: STRING requires text")
+                elif command in ('DEFAULT_DELAY', 'DEFAULTDELAY'):
+                    if not arg or not arg.strip().isdigit():
+                        self.errors.append(
+                            f"Line {line_num}: DEFAULT_DELAY requires milliseconds")
                         continue
-                    self.commands.append({
-                        'type': 'string',
-                        'text': arg
-                    })
+                    self.default_delay = int(arg.strip())
+
+                elif command in ('STRING', 'STRINGLN'):
+                    if arg is None:
+                        self.errors.append(f"Line {line_num}: {command} requires text")
+                        continue
+                    self._append_string(arg, line_num)
+                    if command == 'STRINGLN':
+                        self.commands.append({'type': 'key', 'key': 'ENTER'})
+
+                elif command == 'DEFINE':
+                    # Collected in pass 1 and expanded textually; the line
+                    # itself emits nothing at runtime.
+                    continue
+
+                elif command == 'ATTACKMODE':
+                    # Declares USB gadget modes (HID/STORAGE/NETWORK). Ragnar
+                    # exposes one fixed composite gadget, so there is nothing to
+                    # switch — the payload's keystrokes still run.
+                    continue
 
                 elif command == 'ENTER':
                     self.commands.append({'type': 'key', 'key': 'ENTER'})
@@ -154,34 +262,90 @@ class RubberDuckyScript:
                 elif command == 'TAB':
                     self.commands.append({'type': 'key', 'key': 'TAB'})
 
-                elif command in HID_KEYCODES:
-                    self.commands.append({'type': 'key', 'key': command})
-
-                elif command in MODIFIERS:
-                    # One or more modifiers, then an optional final key, e.g.
-                    # "GUI r", "CTRL ALT t", "CTRL ALT DELETE".
-                    mods = MODIFIERS[command]
-                    key = None
-                    for tok in (arg.split() if arg else []):
-                        tu = tok.upper()
-                        if tu in MODIFIERS:
-                            mods |= MODIFIERS[tu]
-                        else:
-                            key = tu  # first non-modifier token is the key
-                            break
-                    self.commands.append({
-                        'type': 'key_with_modifier',
-                        'key': key,
-                        'modifiers': mods
-                    })
-
                 else:
-                    self.errors.append(f"Line {line_num}: Unknown command '{command}'")
+                    self._parse_key_line(command, arg, line_num)
 
             except Exception as e:
                 self.errors.append(f"Line {line_num}: {str(e)}")
 
         return len(self.errors) == 0
+
+    def _append_string(self, text: str, line_num: int):
+        """Append one string-typing command, honouring literal escapes."""
+        self.commands.append({'type': 'string', 'text': text})
+
+    def _parse_key_line(self, command: str, arg: Optional[str], line_num: int):
+        """Handle a key press line: ``ENTER``, ``GUI r``, ``CTRL-ALT t``, ...
+
+        Modifiers may arrive in the command (``CTRL-ALT``), in the argument
+        (``CTRL ALT t``), or both, so the tokens are consumed left to right and
+        the first non-modifier is the key.
+        """
+        mods = 0
+        tokens: List[str] = []
+        if '-' in command:
+            pieces = command.split('-')
+            if all(p in MODIFIERS for p in pieces):
+                for p in pieces:
+                    mods |= MODIFIERS[p]
+            else:
+                tokens.append(command)
+        else:
+            tokens.append(command)
+        if arg:
+            tokens.extend(arg.split())
+
+        key = None
+        for tok in tokens:
+            upper = tok.upper()
+            if upper in MODIFIERS:
+                mods |= MODIFIERS[upper]
+                continue
+            key = KEY_ALIASES.get(upper, upper)
+            if key not in HID_KEYCODES:
+                what = 'command' if tok is tokens[0] else 'key'
+                self.errors.append(f"Line {line_num}: Unknown {what} '{upper}'")
+                return
+            break
+
+        if mods:
+            self.commands.append({'type': 'key_with_modifier', 'key': key,
+                                  'modifiers': mods})
+        else:
+            self.commands.append({'type': 'key', 'key': key})
+
+    @staticmethod
+    def _collect_defines(lines: List[str]) -> Dict[str, str]:
+        """Gather ``DEFINE <name> <value>`` constants, in file order.
+
+        DEFINE lines inside an EXTENSION block belong to that extension's own
+        scope and are skipped, so a shared constant name cannot leak in.
+        """
+        defines: Dict[str, str] = {}
+        in_extension = False
+        for raw in lines:
+            line = raw.strip()
+            if not line or line.startswith('#'):
+                continue
+            parts = line.split(None, 2)
+            cmd = parts[0].upper()
+            if cmd == 'EXTENSION':
+                in_extension = True
+                continue
+            if cmd == 'END_EXTENSION':
+                in_extension = False
+                continue
+            if in_extension or cmd != 'DEFINE' or len(parts) < 3:
+                continue
+            name = parts[1]
+            value = parts[2].strip()
+            if value.endswith('"') and value.startswith('"') and len(value) >= 2:
+                value = value[1:-1]
+            defines[name] = value
+            bare = name.lstrip('#$')
+            if bare and bare != name:
+                defines[bare] = value
+        return defines
 
     def parse_text_format(self, content: str) -> bool:
         """Parse plain text instructions
@@ -325,6 +489,11 @@ class RubberDuckyScript:
                             self._send_key_with_modifier(fh, cmd['key'], cmd['modifiers'])
 
                         executed += 1
+
+                        # DEFAULT_DELAY is the breathing room between commands;
+                        # an explicit DELAY already provided its own pause.
+                        if self.default_delay and cmd['type'] != 'delay':
+                            time.sleep(self.default_delay / 1000.0)
 
                     except Exception as e:
                         return {
@@ -654,6 +823,190 @@ def install_payload(name: str) -> Dict:
         return {'success': True, 'name': base}
     except Exception as e:
         logger.error(f"Error installing payload {base}: {e}")
+        return {'success': False, 'error': str(e)}
+
+
+# ---------------------------------------------------------------------------
+# Hak5 payload library (github.com/hak5/usbrubberducky-payloads).
+#
+# Layout is nested and cannot be listed by list_scripts(): every payload is a
+# directory holding payload.txt —
+#     payloads/library/<category>/<PayloadName>/payload.txt
+# so this section walks the tree, keeps the category in the label, and reports
+# per-payload DuckyScript compatibility, because the library is mostly
+# DuckyScript 3.0 and this executor implements a subset of it.
+# ---------------------------------------------------------------------------
+HAK5_LIBRARY_SUBDIR = Path('payloads') / 'library'
+
+# Installed Hak5 payloads are prefixed so they never overwrite a hand-written
+# script in files/rubber-ducky/ that happens to share the payload's name.
+HAK5_INSTALL_PREFIX = 'hak5_'
+
+# path -> (mtime, compat dict). Compatibility costs a real parse (~1.6 ms per
+# payload, 0.4 s across the library), so it is cached until the file changes.
+_hak5_compat_cache: Dict[str, Tuple[float, Dict]] = {}
+
+
+def _hak5_candidate_dirs() -> List[Path]:
+    """Directories searched for a Hak5 clone, most specific first."""
+    ragnar_root = Path(__file__).resolve().parent.parent
+    candidates = []
+    env = os.environ.get('HAK5_DUCKY_DIR')
+    if env:
+        candidates.append(Path(env).expanduser())
+    candidates += [
+        Path.home() / 'usbrubberducky-payloads',
+        Path('/home/ragnar/usbrubberducky-payloads'),
+        Path('/home/pi/usbrubberducky-payloads'),
+        ragnar_root.parent / 'usbrubberducky-payloads',
+    ]
+    return candidates
+
+
+def hak5_library_dir() -> Optional[Path]:
+    """Locate a cloned Hak5 payload library, or return None.
+
+    The clone lives outside the Ragnar checkout so ``git pull`` in Ragnar never
+    collides with it; ``$HAK5_DUCKY_DIR`` overrides the search entirely.
+    """
+    for c in _hak5_candidate_dirs():
+        try:
+            if (c / HAK5_LIBRARY_SUBDIR).is_dir():
+                return (c / HAK5_LIBRARY_SUBDIR).resolve()
+        except Exception:
+            continue
+    return None
+
+
+def _hak5_compat(path: Path) -> Dict:
+    """Classify a payload by actually parsing it with this module's parser.
+
+    Running the real parser (rather than matching a keyword list) is the only
+    check that cannot drift from the executor: if ``parse_ducky_format`` would
+    reject it, running it would be rejected too, and the UI must say so.
+    """
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return {'compat': 'unknown', 'error_count': 0, 'first_error': ''}
+    cached = _hak5_compat_cache.get(str(path))
+    if cached and cached[0] == mtime:
+        return cached[1]
+    try:
+        content = path.read_text(encoding='utf-8', errors='replace')
+    except OSError as e:
+        logger.error(f"Error reading Hak5 payload {path}: {e}")
+        return {'compat': 'unknown', 'error_count': 0, 'first_error': str(e)}
+    duck = RubberDuckyScript()
+    ok = duck.parse_ducky_format(content)
+    info = {
+        'compat': 'ok' if ok else 'unsupported',
+        'error_count': len(duck.errors),
+        'first_error': duck.errors[0] if duck.errors else '',
+    }
+    _hak5_compat_cache[str(path)] = (mtime, info)
+    return info
+
+
+def _hak5_install_name(parts) -> str:
+    """Turn a payload's path segments into a safe, collision-free file name.
+
+    ``("GoodDuck",)`` -> ``hak5_GoodDuck.ducky``; a versioned variant nested one
+    level deeper (``("Browser-Passwords-Dropbox-Exfiltration", "Version 01")``)
+    keeps its parent in the name so the two payloads cannot overwrite each
+    other in the flat scripts folder.
+    """
+    joined = '_'.join(parts)
+    cleaned = re.sub(r'[^A-Za-z0-9._-]+', '_', joined).strip('._-')
+    return _safe_script_name(f"{HAK5_INSTALL_PREFIX}{cleaned or 'payload'}.ducky") or ''
+
+
+def list_hak5_payloads() -> Dict:
+    """List every payload in the cloned Hak5 library.
+
+    The tree is walked rather than globbed at a fixed depth because the library
+    nests some payloads one level deeper (``<cat>/<Name>/Version 01/payload.txt``).
+    Returns ``{available, repo, payloads, count, compatible}``. Each payload
+    carries ``category``, ``name``, ``label`` (path below the category),
+    ``rel`` (install key), ``description``, ``compat`` (``ok`` |
+    ``unsupported``), ``error_count`` and ``extra_files`` (companion files the
+    payload expects beside payload.txt).
+    """
+    root = hak5_library_dir()
+    if not root:
+        return {'available': False, 'repo': None, 'payloads': [], 'count': 0,
+                'compatible': 0}
+    payloads = []
+    for src in sorted(root.rglob('payload.txt')):
+        try:
+            rel_dir = src.parent.relative_to(root)
+            parts = rel_dir.parts
+            if len(parts) < 2:
+                # A payload sitting directly in library/ has no category to
+                # file it under, and the real tree never does this.
+                continue
+            category = parts[0]
+            name_parts = parts[1:]
+            info = _hak5_compat(src)
+            description = _first_comment(src)
+            if description.lower().startswith('title:'):
+                description = description[6:].strip()
+            payloads.append({
+                'category': category,
+                'name': parts[-1],
+                'label': '/'.join(name_parts),
+                'rel': rel_dir.as_posix(),
+                'description': description,
+                'size': src.stat().st_size,
+                'extra_files': [p.name for p in src.parent.iterdir()
+                                if p.is_file() and p.name != 'payload.txt'],
+                'install_name': _hak5_install_name(name_parts),
+                **info,
+            })
+        except Exception as e:
+            logger.error(f"Error reading Hak5 payload {src}: {e}")
+    return {
+        'available': True,
+        'repo': str(root),
+        'payloads': payloads,
+        'count': len(payloads),
+        'compatible': sum(1 for p in payloads if p['compat'] == 'ok'),
+    }
+
+
+def install_hak5_payload(rel: str) -> Dict:
+    """Copy ``<category>/<PayloadName>[/<variant>]/payload.txt`` into the folder.
+
+    The copy is prefixed ``hak5_`` and gains one REM line naming where it came
+    from; nothing else in the payload is rewritten. Companion files are not
+    copied — a payload that needs them reports them in the listing instead of
+    silently installing a script that cannot finish.
+    """
+    root = hak5_library_dir()
+    if not root:
+        return {'success': False, 'error': 'Hak5 library not found'}
+    try:
+        src = (root / rel / 'payload.txt').resolve()
+    except Exception:
+        return {'success': False, 'error': 'Invalid payload path'}
+    if root != src and root not in src.parents:
+        return {'success': False, 'error': 'Invalid payload path'}
+    if not src.is_file():
+        return {'success': False, 'error': f'Not in Hak5 library: {rel}'}
+    parts = src.parent.relative_to(root).parts
+    dst_name = _hak5_install_name(parts[1:]) if len(parts) > 1 else ''
+    if not dst_name:
+        return {'success': False, 'error': 'Invalid payload name'}
+    try:
+        body = src.read_text(encoding='utf-8', errors='replace')
+        header = (f"REM Installed from the Hak5 payload library: "
+                  f"{'/'.join(parts)}\n")
+        DEFAULT_SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+        (DEFAULT_SCRIPTS_DIR / dst_name).write_text(header + body, encoding='utf-8')
+        return {'success': True, 'name': dst_name,
+                'compat': _hak5_compat(src)['compat']}
+    except Exception as e:
+        logger.error(f"Error installing Hak5 payload {rel}: {e}")
         return {'success': False, 'error': str(e)}
 
 

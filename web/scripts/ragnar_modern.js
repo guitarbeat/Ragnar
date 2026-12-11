@@ -24524,6 +24524,9 @@ async function rubberDuckyLoadLibrary() {
        then render both as one combined list with per-row Install buttons.*/
     const box = document.getElementById('rubber-ducky-library');
     if (!box) return;
+    // The Hak5 clone is its own (260-payload, nested) list; load it alongside
+    // so one Refresh in the card updates everything visible.
+    rubberDuckyLoadHak5(true);
     box.innerHTML = '<p class="text-gray-500">Loading…</p>';
     try {
         // Fetch both sources; a failure of either (e.g. no RagnarScripts clone)
@@ -24593,6 +24596,118 @@ async function rubberDuckyInstallRagnar(name) {
         const sel = document.getElementById('rubber-ducky-script-select');
         if (sel) { sel.value = data.name; rubberDuckyOnScriptSelect(); }
         rubberDuckyLoadLibrary();   // refresh the installed/reinstall labels
+    } catch (e) {
+        alert('Install failed: ' + e.message);
+    }
+}
+
+// Hak5 library cache, keyed by the unit it was fetched from: the list belongs
+// to whichever unit is selected in "Run on", so switching units must refetch.
+const hak5State = { unit: null, available: false, payloads: [], repo: '', compatible: 0, loading: false };
+
+async function rubberDuckyLoadHak5(force) {
+    /**Fetch the cloned Hak5 payload library for the selected unit, then render.*/
+    const box = document.getElementById('rubber-ducky-hak5');
+    if (!box) return;
+    if (!force && hak5State.unit === duckyState.unit && hak5State.payloads.length) {
+        rubberDuckyHak5Render();
+        return;
+    }
+    if (hak5State.loading) return;
+    hak5State.loading = true;
+    box.innerHTML = '<p class="text-gray-500">Loading…</p>';
+    try {
+        const r = await rdFetch('/api/rubber-ducky/hak5');
+        const data = await _rdJson(r);
+        hak5State.unit = duckyState.unit;
+        hak5State.available = !!data.available;
+        hak5State.payloads = data.payloads || [];
+        hak5State.repo = data.repo || '';
+        hak5State.compatible = data.compatible || 0;
+    } catch (e) {
+        hak5State.unit = duckyState.unit;
+        hak5State.available = false;
+        hak5State.payloads = [];
+        box.innerHTML = `<p class="text-red-400">Error: ${escapeHtml(e.message)}</p>`;
+        hak5State.loading = false;
+        return;
+    }
+    hak5State.loading = false;
+    rubberDuckyHak5Render();
+}
+
+function rubberDuckyHak5Render() {
+    /**Filter + draw the Hak5 list (search box and category picker drive it).*/
+    const box = document.getElementById('rubber-ducky-hak5');
+    if (!box) return;
+    const countEl = document.getElementById('rubber-ducky-hak5-count');
+    if (!hak5State.available) {
+        if (countEl) countEl.textContent = '';
+        box.innerHTML = '<p class="text-gray-500">No Hak5 library clone found on this unit. '
+            + 'Clone <span class="text-gray-400">hak5/usbrubberducky-payloads</span> into <code class="bg-slate-800 px-1 rounded">~/usbrubberducky-payloads</code>.</p>';
+        return;
+    }
+    const sel = document.getElementById('rubber-ducky-hak5-category');
+    if (sel) {
+        const cats = [...new Set(hak5State.payloads.map(p => p.category))].sort();
+        const keep = sel.value;
+        sel.innerHTML = '<option value="">All categories</option>'
+            + cats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+        sel.value = cats.includes(keep) ? keep : '';
+    }
+    const q = ((document.getElementById('rubber-ducky-hak5-search') || {}).value || '').trim().toLowerCase();
+    const cat = ((document.getElementById('rubber-ducky-hak5-category') || {}).value || '');
+    const rows = hak5State.payloads.filter(p => {
+        if (cat && p.category !== cat) return false;
+        if (!q) return true;
+        return ((p.label || p.name) + ' ' + (p.description || '') + ' ' + p.category).toLowerCase().includes(q);
+    });
+    if (countEl) {
+        countEl.textContent = `${rows.length} of ${hak5State.payloads.length} · ${hak5State.compatible} runnable`;
+    }
+    if (!rows.length) {
+        box.innerHTML = '<p class="text-gray-500">No payloads match that filter.</p>';
+        return;
+    }
+    box.innerHTML = '';
+    rows.forEach(p => {
+        const row = document.createElement('div');
+        row.className = 'flex items-start justify-between gap-2 border-b border-slate-800 pb-2';
+        const ok = p.compat === 'ok';
+        const badge = ok
+            ? '<span class="text-[10px] uppercase tracking-wide bg-emerald-900/60 text-emerald-300 px-1.5 py-0.5 rounded shrink-0" title="Runs on this executor">runs</span>'
+            : `<span class="text-[10px] uppercase tracking-wide bg-amber-900/60 text-amber-300 px-1.5 py-0.5 rounded shrink-0" title="${escapeHtml(p.first_error || 'DuckyScript 3.0')}">3.0</span>`;
+        const catTag = `<span class="text-[10px] uppercase tracking-wide bg-slate-700 text-gray-400 px-1.5 py-0.5 rounded shrink-0">${escapeHtml(p.category)}</span>`;
+        const extra = (p.extra_files && p.extra_files.length)
+            ? `<span class="text-[10px] bg-slate-800 text-gray-400 px-1.5 py-0.5 rounded shrink-0" title="Expects ${escapeHtml(p.extra_files.join(', '))} beside payload.txt — not copied">+${p.extra_files.length} file${p.extra_files.length > 1 ? 's' : ''}</span>`
+            : '';
+        row.innerHTML = `<div class="min-w-0"><div class="text-gray-200 flex items-center gap-1.5 flex-wrap"><span class="truncate">${escapeHtml(p.label || p.name)}</span>${badge}${catTag}${extra}</div>`
+            + `<div class="text-gray-500 truncate">${escapeHtml(p.description || '')}</div></div>`;
+        const btn = document.createElement('button');
+        btn.className = 'text-xs px-2 py-1 rounded shrink-0 bg-slate-700 hover:bg-slate-600 text-white';
+        btn.textContent = 'Install';
+        btn.onclick = () => rubberDuckyInstallHak5(p.rel, ok);
+        row.appendChild(btn);
+        box.appendChild(row);
+    });
+}
+
+async function rubberDuckyInstallHak5(rel, runnable) {
+    /**Copy one Hak5 payload in, select it, and say plainly when it cannot run.*/
+    if (!runnable && !confirm('This payload uses DuckyScript 3.0 control flow that Ragnar does not implement yet.\n\n'
+        + 'It will be copied into files/rubber-ducky/ but running it will fail with parse errors. Install anyway?')) {
+        return;
+    }
+    try {
+        const r = await rdFetch('/api/rubber-ducky/hak5/install', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ rel })
+        });
+        const data = await _rdJson(r);
+        if (!r.ok || !data.success) throw new Error(data.error || 'install failed');
+        await rubberDuckyRefreshScripts();
+        const sel = document.getElementById('rubber-ducky-script-select');
+        if (sel) { sel.value = data.name; rubberDuckyOnScriptSelect(); }
     } catch (e) {
         alert('Install failed: ' + e.message);
     }

@@ -23478,6 +23478,33 @@ def rubber_ducky_ragnar_scripts_install():
         return jsonify({'error': str(e)}), 500
 
 
+@app.route('/api/rubber-ducky/hak5', methods=['GET'])
+def rubber_ducky_hak5():
+    """List the cloned Hak5 payload library (payloads/library/<cat>/<name>/)."""
+    try:
+        from python.rubber_ducky import list_hak5_payloads
+        return jsonify(list_hak5_payloads())
+    except Exception as e:
+        logger.error(f"Error listing Hak5 payloads: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/rubber-ducky/hak5/install', methods=['POST'])
+def rubber_ducky_hak5_install():
+    """Install one Hak5 payload into files/rubber-ducky/ as hak5_<name>.ducky."""
+    try:
+        guard = _ducky_mesh_write_guard()
+        if guard:
+            return guard
+        from python.rubber_ducky import install_hak5_payload
+        rel = (request.get_json(silent=True) or {}).get('rel')
+        result = install_hak5_payload(rel)
+        return jsonify(result), (200 if result.get('success') else 400)
+    except Exception as e:
+        logger.error(f"Error installing Hak5 payload: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/api/rubber-ducky/save', methods=['POST'])
 def rubber_ducky_save():
     """Create or overwrite a script in the editable scripts folder."""
