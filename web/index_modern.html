@@ -8474,22 +8474,13 @@
                 <h2 class="text-2xl font-bold">Controls</h2>
                 <span id="controls-status" class="text-xs text-gray-400"></span>
             </div>
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div class="grid grid-cols-1 gap-6 max-w-2xl">
                 <div class="glass rounded-xl p-6">
                     <h3 class="text-xl font-semibold mb-1">LCD Orientation</h3>
                     <p class="text-sm text-gray-400 mb-4">Rotate the physical screen. Applies live &mdash; no reboot.</p>
                     <div id="controls-orientation" class="grid grid-cols-2 gap-3">
                         <p class="text-sm text-gray-500 col-span-2">Loading&hellip;</p>
                     </div>
-                </div>
-                <div class="glass rounded-xl p-6">
-                    <h3 class="text-xl font-semibold mb-1">LCD Backlight</h3>
-                    <p class="text-sm text-gray-400 mb-4">Turn the panel's backlight on or off. Applies live and is remembered across reboot.</p>
-                    <div class="flex items-center justify-between p-3 bg-slate-800 bg-opacity-50 rounded-lg">
-                        <span class="text-gray-300 font-medium">Backlight</span>
-                        <button id="controls-backlight-btn" onclick="toggleBacklight()" class="px-5 py-2 rounded-lg font-semibold transition-colors bg-slate-700 text-gray-200">&mdash;</button>
-                    </div>
-                    <p class="text-xs text-gray-500 mt-3">This panel (MPI3501) has an on/off backlight and doesn't support dimming.</p>
                 </div>
             </div>
         </div>
@@ -8901,19 +8892,16 @@
                             <div class="text-sm text-gray-400 mb-3">
                                 3.5" SPI framebuffer display (480×320) driven directly by Ragnar without X11/Chromium.
                             </div>
-                            <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3 text-xs">
+                            <div class="grid grid-cols-3 gap-2 mb-3 text-xs">
                                 <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Resolution</div><div id="lcd-info-size" class="text-gray-200 font-medium">—</div></div>
                                 <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Console (vtcon1)</div><div id="lcd-info-vtcon" class="text-gray-200 font-medium">—</div></div>
                                 <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Orientation</div><div id="lcd-info-orientation" class="text-gray-200 font-medium">—</div></div>
-                                <div class="bg-slate-800/60 rounded px-2 py-1.5"><div class="text-gray-500">Backlight</div><div id="lcd-info-backlight" class="text-gray-200 font-medium">—</div></div>
                             </div>
                             <label class="text-xs text-gray-500 block mb-1">Orientation</label>
                             <div id="lcd-orientation-btns" class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-3"></div>
                             <div class="flex items-center justify-between pt-2 border-t border-gray-700/50">
                                 <span id="lcd-info-frames" class="text-xs text-gray-500">—</span>
                                 <div class="flex items-center gap-2">
-                                    <button id="lcd-backlight-btn" onclick="toggleLcdBacklight()"
-                                            class="px-2 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-gray-200 text-xs">Backlight</button>
                                     <button id="lcd-diagnose-btn" onclick="runLcdDiagnose()"
                                             class="px-2 py-0.5 rounded bg-slate-600 hover:bg-slate-500 text-white text-xs">Diagnose</button>
                                 </div>
@@ -10327,7 +10315,7 @@
     <!-- JavaScript -->
     <script src="/web/scripts/skyview.js?v=20260822-mobile-opacity"></script>
     <script src="/web/scripts/skyview_vr.js?v=20260822-rich-info-panel"></script>
-    <script src="/web/scripts/ragnar_modern.js?v=20261211-http-v22-modbus-v4-lcd2"></script>
+    <script src="/web/scripts/ragnar_modern.js?v=20261211-http-v22-modbus-v4-lcd3"></script>
 
 
 

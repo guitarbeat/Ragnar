@@ -11137,9 +11137,9 @@ def get_status():
 
 
 # ---------------------------------------------------------------------------
-# Controls tab: quick LCD orientation + backlight
+# Controls tab: quick LCD orientation
 # The web server runs inside the root ragnar.service process that also drives
-# the MPI3501 panel, so these endpoints touch GPIO and the live render config
+# the MPI3501 panel, so these endpoints update the live render config
 # directly -- no sudo/helper needed.
 # ---------------------------------------------------------------------------
 _CONTROLS_ORIENTATIONS = [
@@ -11149,28 +11149,6 @@ _CONTROLS_ORIENTATIONS = [
     {"value": 270, "label": "Portrait (flipped)"},
 ]
 _CONTROLS_ORIENTATION_LABELS = {o["value"]: o["label"] for o in _CONTROLS_ORIENTATIONS}
-_BACKLIGHT_GPIO = "22"
-_PINCTRL_BIN = "/usr/local/bin/pinctrl"
-
-
-def _controls_backlight_get():
-    """Read the GPIO22 TFT backlight level. Falls back to the saved intent."""
-    try:
-        out = subprocess.run([_PINCTRL_BIN, "get", _BACKLIGHT_GPIO],
-                             capture_output=True, text=True, timeout=5).stdout.lower()
-        if "| hi" in out or " dh" in out:
-            return True
-        if "| lo" in out or " dl" in out:
-            return False
-    except Exception as exc:
-        logger.debug(f"[controls] backlight get failed: {exc}")
-    return bool(shared_data.config.get("lcd_backlight_on", True))
-
-
-def _controls_backlight_set(on):
-    subprocess.run([_PINCTRL_BIN, "set", _BACKLIGHT_GPIO, "op", "dh" if on else "dl"],
-                   check=True, timeout=5)
-
 
 @app.route('/api/controls/state', methods=['GET'])
 def controls_state():
@@ -11181,7 +11159,6 @@ def controls_state():
         'screen_reversed': rot,
         'orientation_label': _CONTROLS_ORIENTATION_LABELS.get(rot, str(rot)),
         'orientations': _CONTROLS_ORIENTATIONS,
-        'backlight_on': _controls_backlight_get(),
     })
 
 
@@ -11209,23 +11186,6 @@ def controls_orientation():
         logger.debug(f"[controls] set screen_reversed attr failed: {exc}")
     return jsonify({'success': True, 'screen_reversed': val,
                     'orientation_label': _CONTROLS_ORIENTATION_LABELS[val]})
-
-
-@app.route('/api/controls/backlight', methods=['POST'])
-def controls_backlight():
-    data = request.get_json(silent=True) or {}
-    on = bool(data.get('on'))
-    try:
-        _controls_backlight_set(on)
-    except Exception as exc:
-        logger.warning(f"[controls] backlight set failed: {exc}")
-        return jsonify({'success': False, 'error': f'could not set backlight: {exc}'}), 500
-    shared_data.config['lcd_backlight_on'] = on
-    try:
-        shared_data.save_config()
-    except Exception as exc:
-        logger.debug(f"[controls] save_config after backlight failed: {exc}")
-    return jsonify({'success': True, 'backlight_on': on})
 
 
 # ---------------------------------------------------------------------------
@@ -11286,7 +11246,6 @@ def _lcd_status():
     age = round(time.time() - last_blit, 1) if last_blit else None
     frames = int(getattr(shared_data, "fb_frames", 0) or 0)
     rot = normalize_rotation(shared_data.config.get("screen_reversed", 0))
-    backlight = _controls_backlight_get()
     service = _lcd_service_state("ragnar.service")
     kiosk = _lcd_service_state("ragnar-kiosk.service")
     fresh = age is not None and age <= _LCD_STALE_S
@@ -11303,7 +11262,6 @@ def _lcd_status():
          "vtcon1 bind=" + str(vtcon1) + (" (bound: " + ", ".join(fbcon_bound) + ")" if fbcon_bound else "")),
         ("ragnar.service active", service == "active", service),
         ("Chromium kiosk not owning the glass", kiosk != "active", "ragnar-kiosk.service " + kiosk),
-        ("Backlight (GPIO22)", backlight, "on" if backlight else "off"),
     ]
     last_err = getattr(shared_data, "fb_last_error", None)
     if last_err:
@@ -11318,7 +11276,6 @@ def _lcd_status():
         "orientation": rot,
         "orientation_label": _CONTROLS_ORIENTATION_LABELS.get(rot, str(rot)),
         "orientations": _CONTROLS_ORIENTATIONS,
-        "backlight": backlight,
         "service": service,
         "service_exec": main_file or None,
         "frames": frames,

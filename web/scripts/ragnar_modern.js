@@ -25626,7 +25626,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 // ============================================================================
-// CONTROLS TAB (LCD orientation + backlight)
+// CONTROLS TAB (LCD orientation)
 // ============================================================================
 async function loadControls() {
     try {
@@ -25644,23 +25644,11 @@ async function loadControls() {
                 box.appendChild(b);
             });
         }
-        _renderBacklightBtn(st.backlight_on);
         const s = document.getElementById('controls-status');
-        if (s) s.textContent = 'Current: ' + (st.orientation_label || '') +
-            ' \u00b7 backlight ' + (st.backlight_on ? 'on' : 'off');
+        if (s) s.textContent = 'Current: ' + (st.orientation_label || '');
     } catch (e) {
         /* fetchAPI already logs + handles 401 */
     }
-}
-
-function _renderBacklightBtn(on) {
-    const btn = document.getElementById('controls-backlight-btn');
-    if (!btn) return;
-    btn.dataset.on = on ? '1' : '0';
-    btn.textContent = on ? 'On' : 'Off';
-    btn.className = 'px-5 py-2 rounded-lg font-semibold transition-colors ' +
-        (on ? 'bg-green-600 hover:bg-green-500 text-white'
-            : 'bg-slate-700 hover:bg-slate-600 text-gray-200');
 }
 
 async function setOrientation(value) {
@@ -25671,19 +25659,6 @@ async function setOrientation(value) {
         loadMpi3501LcdCard();
     } catch (e) {
         showNotification('Orientation change failed', 'error');
-    }
-}
-
-async function toggleBacklight() {
-    const btn = document.getElementById('controls-backlight-btn');
-    const on = !(btn && btn.dataset.on === '1');
-    try {
-        await postAPI('/api/controls/backlight', { on: on });
-        _renderBacklightBtn(on);
-        loadControls();
-        loadMpi3501LcdCard();
-    } catch (e) {
-        showNotification('Backlight change failed', 'error');
     }
 }
 
@@ -25722,7 +25697,6 @@ async function loadMpi3501LcdCard() {
     _lcdSetText('lcd-info-vtcon', st.vtcon1_bind === '0' ? 'unbound (0)'
         : (st.vtcon1_bind === '1' ? 'bound (1)' : (st.vtcon1_bind || 'n/a')));
     _lcdSetText('lcd-info-orientation', (st.orientation_label || '') + ' (' + st.orientation + '°)');
-    _lcdSetText('lcd-info-backlight', st.backlight ? 'ON' : 'OFF');
     _lcdSetText('lcd-info-frames', st.last_frame_age_s == null
         ? 'No frame drawn yet'
         : (st.frames + ' frames · last ' + st.last_frame_age_s + 's ago'));
@@ -25740,13 +25714,6 @@ async function loadMpi3501LcdCard() {
             box.appendChild(b);
         });
     }
-    const bl = document.getElementById('lcd-backlight-btn');
-    if (bl) {
-        bl.textContent = st.backlight ? 'Backlight: ON' : 'Backlight: OFF';
-        bl.className = 'px-2 py-0.5 rounded text-xs ' + (st.backlight
-            ? 'bg-green-600 hover:bg-green-500 text-white'
-            : 'bg-slate-700 hover:bg-slate-600 text-gray-200');
-    }
 }
 
 async function setLcdOrientation(value) {
@@ -25759,22 +25726,11 @@ async function setLcdOrientation(value) {
     loadMpi3501LcdCard();
 }
 
-async function toggleLcdBacklight() {
-    const on = !(_lcdLastStatus && _lcdLastStatus.backlight);
-    try {
-        await postAPI('/api/controls/backlight', { on: on });
-        showNotification('LCD backlight ' + (on ? 'on' : 'off'), 'success');
-    } catch (e) {
-        showNotification('Backlight change failed', 'error');
-    }
-    loadMpi3501LcdCard();
-}
-
 async function runLcdDiagnose() {
     const btn = document.getElementById('lcd-diagnose-btn');
     const out = document.getElementById('lcd-diagnose-report');
     if (btn) { btn.disabled = true; btn.textContent = 'Diagnosing…'; }
-    if (out) { out.classList.remove('hidden'); out.textContent = 'Checking framebuffer, service and backlight…'; }
+    if (out) { out.classList.remove('hidden'); out.textContent = 'Checking framebuffer and service…'; }
     try {
         await loadMpi3501LcdCard();
         const st = _lcdLastStatus;

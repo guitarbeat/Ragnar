@@ -1321,14 +1321,6 @@ if __name__ == "__main__":
         ragnar_thread.start()
 
         display_thread = start_display()
-        # Re-apply the saved TFT backlight state. The boot service
-        # (tft-backlight-on) always turns the panel on; honour a saved "off".
-        try:
-            if shared_data.config.get("lcd_backlight_on", True) is False:
-                subprocess.Popen(["/usr/local/bin/pinctrl", "set", "22", "op", "dl"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception as _bl_exc:
-            logger.debug(f"backlight restore skipped: {_bl_exc}")
 
         if shared_data.config.get("websrv", True):
             try:
