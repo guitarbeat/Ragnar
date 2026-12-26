@@ -3456,7 +3456,7 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
             draw.text((22, 380), "2-5s lag is normal (BLE connect)", font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
                       fill=VIKINGC_DIM, anchor="lt")
         # Effects hint (upstream reserved-color trick)
-        draw.text((W / 2, 418), "Effects: say Magic Forward / Magic Back",
+        draw.text((W / 2, 418), "Teach Alexa: magic forward = hue 269 sat 100",
                   font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
         draw.text((W / 2, 436), "Close Magic Lantern app if lamp ignores Alexa",
                   font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="mm")

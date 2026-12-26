@@ -459,7 +459,18 @@ def lamp_status():
         pass
     last_command = None
     last_result = None
-    if running:
+    bridge_status = None
+    try:
+        with open('/home/ragnar/matter-lamp-data/status.json') as f:
+            bridge_status = json.load(f)
+        last = bridge_status.get('last') or {}
+        if last:
+            last_command = last.get('cmd')
+            last_result = ('ok lag=%sms reused=%s' % (last.get('lag_ms'), last.get('reused'))
+                           if last.get('ok') else 'FAIL %s' % last.get('error'))
+    except Exception:
+        bridge_status = None
+    if running and bridge_status is None:
         try:
             out = subprocess.run(['docker', 'logs', '--tail', '200', 'matter-lamp'],
                                  capture_output=True, text=True, timeout=5)
@@ -522,6 +533,7 @@ def lamp_status():
         'bt_connected': bt_connected,
         'pi_temp_c': pi_temp_c,
         'load': load,
+        'bridge_status': bridge_status,
     })
 
 
@@ -540,6 +552,9 @@ _LAMP_COMMANDS = {
     'purple': ['rgb', '124', '0', '255'],
     'dim': ['level', '25'],
     'bright': ['level', '100'],
+    'identify': ['identify'],
+    'magic_forward': ['effect', '1'],
+    'magic_back': ['effect', '2'],
 }
 _lamp_cmd_lock = threading.Lock()
 
