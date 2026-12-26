@@ -238,13 +238,73 @@ _LAMP_CACHE = {"at": 0.0, "data": {"ok": False, "known": False}, "busy": False}
 _LAMP_LOCK = threading.Lock()
 LAMP_TTL_S = 30.0
 
+LAMP_DATA_DIR = "/home/ragnar/matter-lamp-data"  # absolute: renderer runs as root, ~ is /root
+LAMP_BACKUP_DIR = "/home/ragnar/backups/matter-lamp"
+LAMP_MAC = "BE:28:0C:00:9A:CF"
+_COLOR_NAMES = [
+    ("Red", (255,0,0)), ("Orange", (255,128,0)), ("Yellow", (255,255,0)),
+    ("Green", (0,255,0)), ("Cyan", (0,255,255)), ("Blue", (0,0,255)),
+    ("Purple", (128,0,255)), ("Magenta", (255,0,255)), ("Pink", (255,128,192)),
+    ("Warm white", (255,165,70)), ("White", (255,255,255)),
+]
+
+def _color_name(rgb):
+    if not rgb:
+        return ""
+    return min(_COLOR_NAMES, key=lambda c: sum((a-b)**2 for a,b in zip(rgb, c[1])))[0]
+
+def _parse_iso(s):
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+def _lamp_history():
+    """Last bridge commands from docker logs. bridge.mjs logs
+    '<locale time> Corner Lamp rgb R G B' then '  -> MELK-OA21 ... ok'."""
+    entries = []
+    try:
+        r = subprocess.run(["docker", "logs", "--timestamps", "--tail", "12000", "matter-lamp"],
+                           capture_output=True, text=True, timeout=6.0)
+        lines = (r.stdout + r.stderr).splitlines()
+    except Exception:
+        return entries
+    pending = None
+    for line in lines:
+        parts = line.split(" ", 1)
+        if len(parts) < 2:
+            continue
+        at = _parse_iso(parts[0])
+        body = parts[1]
+        m = re.search(r"Corner Lamp\s+(on|off|rgb \d+ \d+ \d+|level \d+|effect \d+|warmwhite)\s*$", body)
+        if m:
+            pending = {"cmd": m.group(1), "at": at, "ok": None, "dur_s": None}
+            entries.append(pending)
+            continue
+        if pending is not None and "->" in body:
+            pending["ok"] = body.strip().endswith(" ok") or " ok" in body
+            if at and pending.get("at"):
+                pending["dur_s"] = round(max(0.0, at - pending["at"]), 1)
+            pending = None
+    return entries[-12:]
+
 def _lamp_facts():
     data = {"ok": False, "known": True, "bridge": False, "matter": False,
-            "bt_held": None, "last": "", "pairing_age_s": None}
+            "bt_held": None, "bt_rssi": None, "last": "", "pairing_age_s": None,
+            "paired_at": None, "backup_age_s": None, "bridge_uptime_s": None,
+            "restarts": None, "history": [], "state": {}, "health": ""}
     try:
-        out = _run(["docker", "inspect", "-f", "{{.State.Running}}", "matter-lamp"], timeout=2.5).strip()
-        data["bridge"] = out == "true"
-        if not out:
+        out = _run(["docker", "inspect", "-f",
+                    "{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}",
+                    "matter-lamp"], timeout=2.5).strip()
+        bits = out.split("|")
+        if len(bits) == 3:
+            data["bridge"] = bits[0] == "true"
+            started = _parse_iso(bits[1])
+            if started and data["bridge"]:
+                data["bridge_uptime_s"] = max(0, int(time.time() - started))
+            data["restarts"] = int(bits[2])
+        elif not out:
             data["bridge"] = _run(["systemctl", "is-active", "matter-lamp"], timeout=2.5).strip() == "active"
     except Exception:
         pass
@@ -255,35 +315,63 @@ def _lamp_facts():
         pass
     data["ok"] = bool(data["bridge"] and data["matter"])
     try:
-        info = _run(["bluetoothctl", "info", "BE:28:0C:00:9A:CF"], timeout=2.5)
+        info = _run(["bluetoothctl", "info", LAMP_MAC], timeout=2.5)
         if "Connected:" in info:
             data["bt_held"] = "Connected: yes" in info
+        m = re.search(r"RSSI:\s*(-?\d+)", info)
+        if m:
+            data["bt_rssi"] = int(m.group(1))
     except Exception:
         pass
+    hist = _lamp_history()
+    data["history"] = hist[-3:]
+    state = {}
+    for e in hist:
+        cmd = e["cmd"]
+        if cmd == "on":
+            state["power"] = True
+        elif cmd == "off":
+            state["power"] = False
+        elif cmd.startswith("rgb "):
+            rgb = tuple(int(x) for x in cmd.split()[1:4])
+            state.update(rgb=rgb, color=_color_name(rgb), power=True, effect=None)
+        elif cmd.startswith("level "):
+            state["level"] = int(cmd.split()[1]); state["power"] = True
+        elif cmd.startswith("effect "):
+            code = int(cmd.split()[1])
+            state["effect"] = {1: "Magic Forward", 2: "Magic Back"}.get(code, f"Effect {code}")
+            state["power"] = True
+        elif cmd == "warmwhite":
+            state.update(rgb=(255,165,70), color="Warm white", power=True, effect=None)
+        state["at"] = e.get("at"); state["dur_s"] = e.get("dur_s"); state["ok"] = e.get("ok")
+    data["state"] = state
+    if hist:
+        last = hist[-1]
+        data["last"] = last["cmd"] + (" ok" if last.get("ok") else (" failed" if last.get("ok") is False else ""))
+    # Pairing: absolute path (root renderer), dir mtime is pairing creation.
     try:
-        logs = _run(["docker", "logs", "--tail", "80", "matter-lamp"], timeout=3.0)
-        # docker logs writes to stderr too; _run only returns stdout, so this is best-effort.
-        for line in reversed(logs.splitlines()):
-            if "Corner Lamp" in line:
-                data["last"] = line.strip()[-64:]
-                break
-    except Exception:
-        pass
-    if not data["last"]:
-        try:
-            r = subprocess.run(["docker", "logs", "--tail", "80", "matter-lamp"],
-                               capture_output=True, text=True, timeout=3.0)
-            for line in reversed((r.stdout + r.stderr).splitlines()):
-                if "Corner Lamp" in line and ("->" in line or "rgb" in line or "level" in line):
-                    data["last"] = line.strip()[-64:]
-                    break
-        except Exception:
-            pass
-    try:
-        mt = os.path.getmtime(os.path.expanduser("~/matter-lamp-data"))
-        data["pairing_age_s"] = max(0, int(time.time() - mt))
+        st = os.stat(LAMP_DATA_DIR)
+        paired = getattr(st, "st_birthtime", None) or st.st_mtime
+        data["paired_at"] = paired
+        data["pairing_age_s"] = max(0, int(time.time() - paired))
     except OSError:
         pass
+    try:
+        backups = [os.path.join(LAMP_BACKUP_DIR, f) for f in os.listdir(LAMP_BACKUP_DIR)
+                   if f.endswith(".tgz")]
+        if backups:
+            newest = max(os.path.getmtime(b) for b in backups)
+            data["backup_age_s"] = max(0, int(time.time() - newest))
+    except OSError:
+        pass
+    if data["ok"] and data["bt_held"]:
+        data["health"] = "Bridge up, Bluetooth held by app?"
+    elif data["ok"]:
+        data["health"] = "Alexa can reach the lamp"
+    elif not data["bridge"]:
+        data["health"] = "Bridge container is down"
+    else:
+        data["health"] = "Matter port silent, check Echo"
     return data
 
 def lamp_status():
@@ -3281,41 +3369,97 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         draw.text((W / 2, 55), f"Corner Lamp  -  {stamp}",
                   font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
                   fill=VIKINGC_INK, anchor="mm")
-        # Hero state
-        _rrect(draw, (10, 98, W - 10, 190), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        # Hero: state + inferred color swatch
+        state = st.get("state") or {}
+        rgb_val = state.get("rgb")
+        _rrect(draw, (10, 78, W - 10, 152), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
         col = _c(disp, draw, "good") if ok else _c(disp, draw, "bad")
-        draw.ellipse((28, 122, 52, 146), fill=col)
-        draw.text((64, 134), "ONLINE" if ok else "OFFLINE",
-                  font=_font(disp, "ArialB.TTF", 30, fallback="Arial.ttf"), fill=col, anchor="lm")
-        draw.text((28, 168), "Alexa bridge ready" if ok else "Check Pi, lamp power, Magic Lantern app closed",
-                  font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="lm")
+        draw.ellipse((24, 94, 46, 116), fill=col)
+        draw.text((56, 105), "ONLINE" if ok else "OFFLINE",
+                  font=_font(disp, "ArialB.TTF", 28, fallback="Arial.ttf"), fill=col, anchor="lm")
+        if rgb_val:
+            draw.ellipse((W - 76, 88, W - 28, 136), fill=tuple(rgb_val), outline=VIKINGC_BORDER, width=2)
+        health = st.get("health") or ("Alexa can reach the lamp" if ok else "Check Pi and lamp power")
+        draw.text((24, 136), clip_text(_font(disp, "Arial.ttf", 13, fallback="ArialB.TTF"), health, W - 48),
+                  font=_font(disp, "Arial.ttf", 13, fallback="ArialB.TTF"), fill=VIKINGC_INK, anchor="lm")
+        # Inferred lamp state line
+        bits = []
+        if state.get("power") is True:
+            bits.append("On")
+        elif state.get("power") is False:
+            bits.append("Off")
+        if state.get("effect"):
+            bits.append(state["effect"])
+        elif state.get("color"):
+            bits.append(state["color"])
+        if state.get("level") is not None:
+            bits.append(f"{state['level']}%")
+        if state.get("at"):
+            bits.append(fmt_duration(max(0, int(time.time() - state["at"]))) + " ago")
+        state_txt = "  -  ".join(bits) if bits else "No commands seen since bridge start"
+        draw.text((W / 2, 166), clip_text(_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"), state_txt, W - 24),
+                  font=_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
         # Detail rows
         bt = st.get("bt_held")
-        bt_txt = "held (app connected?)" if bt else ("free" if bt is False else "unknown")
-        age = st.get("pairing_age_s")
-        age_txt = fmt_duration(age) + " ago" if age is not None else "unknown"
+        bt_txt = "held (app?)" if bt else ("free" if bt is False else "unknown")
+        if st.get("bt_rssi") is not None:
+            bt_txt += f"  {st['bt_rssi']} dBm"
+        paired_at = st.get("paired_at")
+        if paired_at:
+            when = datetime.fromtimestamp(paired_at, _DISPLAY_TZ) if _DISPLAY_TZ else datetime.fromtimestamp(paired_at)
+            pair_txt = when.strftime("%b %d") + "  (" + fmt_duration(st.get("pairing_age_s") or 0) + ")"
+        else:
+            pair_txt = "not paired"
+        backup = st.get("backup_age_s")
+        backup_txt = fmt_duration(backup) + " ago" if backup is not None else "none yet"
+        up = st.get("bridge_uptime_s")
+        bridge_txt = ("up " + fmt_duration(up)) if up is not None else ("running" if st.get("bridge") else "down")
+        if st.get("restarts"):
+            bridge_txt += f"  x{st['restarts']} restarts"
         temp = facts.get("cpu_temp_c")
         rows = (
-            ("Bridge", "running" if st.get("bridge") else "down", "good" if st.get("bridge") else "bad"),
-            ("Matter 5541", "listening" if st.get("matter") else "silent", "good" if st.get("matter") else "bad"),
-            ("Bluetooth", bt_txt, "warn" if bt else "ink"),
-            ("Pairing data", age_txt, "ink"),
+            ("Bridge", bridge_txt, "good" if st.get("bridge") else "bad"),
+            ("Bluetooth", bt_txt + "  ..9A:CF", "warn" if bt else "ink"),
+            ("Alexa paired", pair_txt, "ink"),
+            ("Backup", backup_txt, "ink"),
             ("Pi temp", f"{temp:.0f}\u00b0C" if temp is not None else "?", "ink"),
         )
-        _rrect(draw, (10, 202, W - 10, 366), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        y = 222
+        _rrect(draw, (10, 182, W - 10, 322), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        y = 200
         lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
         val_f = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
         for lab, val, tn in rows:
             draw.text((22, y), lab.upper(), font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lm")
             c = VIKINGC_INK if tn == "ink" else _c(disp, draw, tn)
-            draw.text((W - 22, y), clip_text(val_f, val, 150), font=val_f, fill=c, anchor="rm")
-            y += 30
-        # Last command strip
-        _rrect(draw, (10, 378, W - 10, 438), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        draw.text((22, 390), "LAST COMMAND", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
-        last = st.get("last") or "none seen yet"
-        draw.text((22, 410), clip_text(val_f, last, W - 44), font=val_f, fill=VIKINGC_INK, anchor="lt")
+            draw.text((W - 22, y), clip_text(val_f, val, 165), font=val_f, fill=c, anchor="rm")
+            y += 27
+        # Recent commands
+        _rrect(draw, (10, 332, W - 10, 402), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        draw.text((22, 340), "RECENT COMMANDS", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+        hist = st.get("history") or []
+        if hist:
+            hy = 358
+            for e in reversed(hist[-3:]):
+                when = ""
+                if e.get("at"):
+                    dt = datetime.fromtimestamp(e["at"], _DISPLAY_TZ) if _DISPLAY_TZ else datetime.fromtimestamp(e["at"])
+                    when = dt.strftime("%I:%M %p").lstrip("0")
+                mark = "ok" if e.get("ok") else ("FAIL" if e.get("ok") is False else "..")
+                line = f"{when}  {e.get('cmd','')}  {mark}"
+                if e.get("dur_s") is not None:
+                    line += f"  {e['dur_s']}s"
+                draw.text((22, hy), clip_text(val_f, line, W - 44), font=val_f,
+                          fill=VIKINGC_INK if e.get("ok") else _c(disp, draw, "warn"), anchor="lt")
+                hy += 17
+        else:
+            draw.text((22, 362), "Ask Alexa for a color", font=val_f, fill=VIKINGC_DIM, anchor="lt")
+            draw.text((22, 380), "2-5s lag is normal (BLE connect)", font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
+                      fill=VIKINGC_DIM, anchor="lt")
+        # Effects hint (upstream reserved-color trick)
+        draw.text((W / 2, 418), "Effects: say Magic Forward / Magic Back",
+                  font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
+        draw.text((W / 2, 436), "Close Magic Lantern app if lamp ignores Alexa",
+                  font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="mm")
         _vikingc_footer(disp, draw, W, H, 3, hdr, net)
         _vikingc_ornaments(disp, image, W, H)
         return
