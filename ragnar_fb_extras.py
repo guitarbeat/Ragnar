@@ -253,6 +253,20 @@ def _color_name(rgb):
         return ""
     return min(_COLOR_NAMES, key=lambda c: sum((a-b)**2 for a,b in zip(rgb, c[1])))[0]
 
+def rssi_quality(dbm):
+    if dbm is None:
+        return None
+    if dbm > -60:
+        return "Excellent"
+    if dbm >= -75:
+        return "Good"
+    if dbm >= -85:
+        return "Fair"
+    return "Weak"
+
+def rssi_bars(dbm):
+    return {"Excellent": 4, "Good": 3, "Fair": 2, "Weak": 1}.get(rssi_quality(dbm), 0)
+
 def _parse_iso(s):
     try:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
@@ -290,7 +304,7 @@ def _lamp_history():
 
 def _lamp_facts():
     data = {"ok": False, "known": True, "bridge": False, "matter": False,
-            "bt_held": None, "bt_rssi": None, "last": "", "pairing_age_s": None,
+            "bt_held": None, "bt_rssi": None, "rssi": {}, "last": "", "pairing_age_s": None,
             "paired_at": None, "backup_age_s": None, "bridge_uptime_s": None,
             "restarts": None, "history": [], "state": {}, "health": ""}
     try:
@@ -321,6 +335,21 @@ def _lamp_facts():
         m = re.search(r"RSSI:\s*(-?\d+)", info)
         if m:
             data["bt_rssi"] = int(m.group(1))
+    except Exception:
+        pass
+    # RSSI from bridge status.json (advertisement scan, updated ~60s)
+    try:
+        import json as _json
+        with open(os.path.join(LAMP_DATA_DIR, "status.json")) as _f:
+            _rssi = (_json.load(_f) or {}).get("rssi") or {}
+        if isinstance(_rssi.get("dbm"), (int, float)):
+            _dbm = int(_rssi["dbm"])
+            _at = _parse_iso(_rssi.get("at") or "")
+            data["bt_rssi"] = _dbm
+            data["rssi"] = {"dbm": _dbm, "quality": _rssi.get("quality") or rssi_quality(_dbm),
+                            "at": _at, "age_s": max(0, int(time.time() - _at)) if _at else None,
+                            "min_dbm": _rssi.get("min_dbm"), "max_dbm": _rssi.get("max_dbm"),
+                            "bars": rssi_bars(_dbm)}
     except Exception:
         pass
     hist = _lamp_history()
@@ -3402,8 +3431,18 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         # Detail rows
         bt = st.get("bt_held")
         bt_txt = "held (app?)" if bt else ("free" if bt is False else "unknown")
-        if st.get("bt_rssi") is not None:
-            bt_txt += f"  {st['bt_rssi']} dBm"
+        _rssi = st.get("rssi") or {}
+        if _rssi.get("dbm") is not None:
+            sig_txt = f"{_rssi['dbm']} dBm {_rssi.get('quality') or ''}".strip()
+            if _rssi.get("min_dbm") is not None and _rssi.get("max_dbm") is not None:
+                sig_txt += f"  {_rssi['min_dbm']}..{_rssi['max_dbm']}"
+            sig_tone = "good" if _rssi["dbm"] >= -75 else ("warn" if _rssi["dbm"] >= -85 else "bad")
+        elif st.get("bt_rssi") is not None:
+            sig_txt = f"{st['bt_rssi']} dBm {rssi_quality(st['bt_rssi']) or ''}".strip()
+            sig_tone = "ink"
+        else:
+            sig_txt = "measuring..."
+            sig_tone = "ink"
         paired_at = st.get("paired_at")
         if paired_at:
             when = datetime.fromtimestamp(paired_at, _DISPLAY_TZ) if _DISPLAY_TZ else datetime.fromtimestamp(paired_at)
@@ -3418,27 +3457,35 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
             bridge_txt += f"  x{st['restarts']} restarts"
         temp = facts.get("cpu_temp_c")
         rows = (
+            ("Signal", sig_txt, sig_tone),
             ("Bridge", bridge_txt, "good" if st.get("bridge") else "bad"),
             ("Bluetooth", bt_txt + "  ..9A:CF", "warn" if bt else "ink"),
             ("Alexa paired", pair_txt, "ink"),
             ("Backup", backup_txt, "ink"),
             ("Pi temp", f"{temp:.0f}\u00b0C" if temp is not None else "?", "ink"),
         )
-        _rrect(draw, (10, 182, W - 10, 322), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        y = 200
+        _rrect(draw, (10, 182, W - 10, 336), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        y = 198
         lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
         val_f = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
         for lab, val, tn in rows:
             draw.text((22, y), lab.upper(), font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lm")
             c = VIKINGC_INK if tn == "ink" else _c(disp, draw, tn)
-            draw.text((W - 22, y), clip_text(val_f, val, 165), font=val_f, fill=c, anchor="rm")
-            y += 27
+            draw.text((W - 22, y), clip_text(val_f, val, 185), font=val_f, fill=c, anchor="rm")
+            if lab == "Signal":
+                bars = (_rssi.get("bars") if _rssi else rssi_bars(st.get("bt_rssi"))) or 0
+                for i in range(4):
+                    bh = 5 + i * 3
+                    bx = 92 + i * 9
+                    draw.rectangle((bx, y + 7 - bh, bx + 6, y + 7),
+                                   fill=_c(disp, draw, sig_tone) if i < bars else VIKINGC_BORDER)
+            y += 24
         # Recent commands
-        _rrect(draw, (10, 332, W - 10, 402), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        draw.text((22, 340), "RECENT COMMANDS", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+        _rrect(draw, (10, 344, W - 10, 408), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        draw.text((22, 350), "RECENT COMMANDS", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
         hist = st.get("history") or []
         if hist:
-            hy = 358
+            hy = 366
             for e in reversed(hist[-3:]):
                 when = ""
                 if e.get("at"):
@@ -3450,13 +3497,14 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
                     line += f"  {e['dur_s']}s"
                 draw.text((22, hy), clip_text(val_f, line, W - 44), font=val_f,
                           fill=VIKINGC_INK if e.get("ok") else _c(disp, draw, "warn"), anchor="lt")
-                hy += 17
+                hy += 15
         else:
-            draw.text((22, 362), "Ask Alexa for a color", font=val_f, fill=VIKINGC_DIM, anchor="lt")
-            draw.text((22, 380), "2-5s lag is normal (BLE connect)", font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
+            draw.text((22, 368), "Ask Alexa for a color", font=val_f, fill=VIKINGC_DIM, anchor="lt")
+            draw.text((22, 386), "2-5s lag is normal (BLE connect)", font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
                       fill=VIKINGC_DIM, anchor="lt")
         # Effects hint (upstream reserved-color trick)
-        draw.text((W / 2, 418), "Teach Alexa: magic forward = hue 269 sat 100",
+        _hint = "Weak signal: move lamp or Pi closer" if (_rssi.get("dbm") is not None and _rssi["dbm"] < -85) else "Teach Alexa: magic forward = hue 269 sat 100"
+        draw.text((W / 2, 420), _hint,
                   font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
         draw.text((W / 2, 436), "Close Magic Lantern app if lamp ignores Alexa",
                   font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="mm")

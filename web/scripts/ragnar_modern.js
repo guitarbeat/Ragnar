@@ -35024,6 +35024,7 @@ function fetchLampStatus() {
         s.textContent = d.running ? 'Online' : 'Offline';
         sub.textContent = d.running
             ? ('Matter ' + (d.udp_5541_listening ? 'listening' : 'not listening')
+               + (d.rssi_dbm != null ? ' · ' + d.rssi_dbm + ' dBm ' + (d.rssi_quality || '') : '')
                + (d.last_command ? ' · ' + d.last_command : ''))
             : 'matter-lamp container not running';
         sub.title = sub.textContent;
@@ -35053,10 +35054,14 @@ function _lampRender(d) {
     set('lamp-page-bridge', online ? 'Running' : (d.container_status || 'Down'));
     set('lamp-page-bridge-sub', 'Matter port 5541 ' + (d.udp_5541_listening ? 'listening' : 'not listening')
         + (d.restarts ? ' · ' + d.restarts + ' restarts' : ''));
-    set('lamp-page-bt', d.bt_connected ? 'Held' : 'Free');
-    set('lamp-page-bt-sub', d.bt_connected
-        ? 'Something holds the lamp. Close Magic Lantern if Alexa fails.'
-        : 'No one is holding the lamp. Ready for commands.');
+    set('lamp-page-bt', d.rssi_dbm != null ? d.rssi_dbm + ' dBm ' + (d.rssi_quality || '') : (d.bt_connected ? 'Held' : 'Free'));
+    set('lamp-page-bt-sub', (d.bt_connected
+        ? 'Something holds the lamp. Close Magic Lantern if Alexa fails. '
+        : 'Bluetooth free. ')
+        + (d.rssi_dbm != null
+            ? 'Signal ' + _lampAge(d.rssi_at) + ', range ' + d.rssi_min_dbm + ' to ' + d.rssi_max_dbm + ' dBm.'
+              + (d.rssi_dbm < -85 ? ' Weak: move lamp or Pi closer.' : '')
+            : 'Signal measuring.'));
     set('lamp-page-last', d.last_command || 'None yet');
     set('lamp-page-last-sub', d.last_result || ' ');
     set('lamp-page-pairing', _lampAge(d.data_mtime));
