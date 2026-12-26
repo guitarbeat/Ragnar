@@ -484,7 +484,7 @@ def lamp_status():
     data_mtime = None
     try:
         data_mtime = datetime.fromtimestamp(
-            os.path.getmtime(os.path.expanduser('~/matter-lamp-data')),
+            os.path.getmtime('/home/ragnar/matter-lamp-data'),  # absolute: service runs as root, ~ is /root
             timezone.utc).isoformat()
     except Exception:
         pass
@@ -1308,29 +1308,78 @@ def check_authentication():
     """Enforce authentication on all endpoints when auth is configured."""
     path = request.path
     if not auth_mgr.is_configured():
-        # No local login — everyone is otherwise allowed. But the two
-        # deliberately-limited OUTSIDER roles must stay confined even here, or an
-        # open box would hand them the full dashboard and the whole point of the
-        # role (tag:ragnar-share, or a share token) would be lost. Same
-        # confinement the mesh block below enforces when auth IS configured, so
-        # 2A/2B (tag) and 2C (token) all behave the same with or without a login.
+        # No local login configured: FAIL CLOSED. This service runs as root
+        # with a terminal and an offensive toolset, so an unconfigured box
+        # must not hand the LAN full access. Loopback is allowed so the
+        # operator can complete first-time setup on the device itself
+        # (kiosk included). Non-loopback requests are denied except the
+        # deliberately-limited token/tag roles below, which keep exactly
+        # the same confinement they have when auth IS configured:
+        # share guest (2A/2B), share token (2C), mesh peer, mesh gateway
+        # proxy (secret-gated), and CYD device token.
+        remote = request.remote_addr or ''
+        if remote in ('127.0.0.1', '::1'):
+            return _maybe_mesh_gateway()  # local setup / kiosk on loopback
         if shared_data.config.get('mesh_enabled'):
             is_push = request.method == 'POST' and path == '/api/mesh/files/push'
             if _is_mesh_share_request():            # tailnet share-guest (2A / 2B)
                 share_read = (request.method == 'GET'
                               and path in ('/api/mesh/share/local', '/api/mesh/share/download')
                               and bool(shared_data.config.get('mesh_share_guest_read')))
-                if not (is_push or share_read):
-                    return jsonify({'error': 'Forbidden',
-                                    'detail': 'share-only guest: file share access only'}), 403
-            elif _valid_share_token():              # cross-tailnet token holder (2C)
-                if not is_push:
-                    return jsonify({'error': 'Forbidden',
-                                    'detail': 'share token: file push only'}), 403
-        return _maybe_mesh_gateway()  # No auth set up: allow, but still relay if targeted
+                if is_push or share_read:
+                    return _maybe_mesh_gateway()
+                return jsonify({'error': 'Forbidden',
+                                'detail': 'share-only guest: file share access only'}), 403
+            if _valid_share_token():                # cross-tailnet token holder (2C)
+                if is_push:
+                    return _maybe_mesh_gateway()
+                return jsonify({'error': 'Forbidden',
+                                'detail': 'share token: file push only'}), 403
+            # Mesh gateway relay: secret-gated, same as configured branch.
+            if (request.headers.get('X-Ragnar-Proxy')
+                    and _mesh_secret() and _is_mesh_peer_request()):
+                g.mesh_gateway = True
+                return
+            # Mesh peer scoped roles: same exact-path allowlist as below.
+            peer_read = request.method == 'GET' and path.startswith('/api/mesh/')
+            peer_control = request.method == 'POST' and path == '/api/mesh/control'
+            peer_scan_write = request.method == 'POST' and (
+                path == '/api/mesh/scan/start'
+                or path.startswith('/api/mesh/scan/cancel/'))
+            peer_capture_write = request.method == 'POST' and (
+                path == '/api/mesh/capture/start'
+                or path.startswith('/api/mesh/capture/cancel/'))
+            peer_update = request.method == 'POST' and path == '/api/mesh/update'
+            peer_file_push = request.method == 'POST' and path == '/api/mesh/files/push'
+            if (peer_read or peer_control or peer_scan_write or peer_capture_write
+                    or peer_update or peer_file_push) and _is_mesh_peer_request():
+                return
+        # CYD device token: same exact-path confinement as configured branch.
+        cyd_name = _valid_cyd_token()
+        if cyd_name:
+            cyd_ok = (
+                (request.method == 'GET'  and path == '/api/cyd/status') or
+                (request.method == 'GET'  and path == '/api/cyd/wf') or
+                (request.method == 'POST' and path == '/api/cyd/ingest') or
+                (request.method == 'POST' and path == '/api/cyd/action')
+            )
+            if cyd_ok:
+                g.cyd_node = cyd_name
+                return
+            return jsonify({'error': 'Forbidden',
+                            'detail': 'cyd device token: status/ingest/action only'}), 403
+        logger.warning(
+            f"[auth] no login configured; denied non-loopback "
+            f"{request.method} {path} from {remote} (fail closed; "
+            f"complete setup from loopback on the device)")
+        if path.startswith('/api/'):
+            return jsonify({'error': 'Unauthorized', 'auth_required': True,
+                            'detail': 'no login configured; loopback-only until setup'}), 401
+        return jsonify({'error': 'Forbidden',
+                        'detail': 'no login configured; loopback-only until setup'}), 403
 
     # Whitelist: paths that must be accessible without authentication
-    whitelist_prefixes = ['/login', '/api/auth/', '/api/kill', '/api/provenance']
+    whitelist_prefixes = ['/login', '/api/auth/', '/api/provenance']
     if any(path.startswith(p) for p in whitelist_prefixes):
         return
     # The Bluetooth-link simulator (development, off by default) is its own
@@ -21543,7 +21592,7 @@ def kill_switch():
             logger.warning("Kill switch triggered without proper confirmation")
             return jsonify({
                 'success': False,
-                'error': 'Invalid confirmation token. Use "ERASE_ALL_DATA" to confirm.'
+                'error': 'Invalid confirmation token.'
             }), 403
         
         logger.critical("=" * 80)
