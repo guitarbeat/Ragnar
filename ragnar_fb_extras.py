@@ -60,8 +60,9 @@ PORTRAIT = (320, 480)
 PAGE_DASHBOARD = "dashboard"
 PAGE_NETWORK = "network"
 PAGE_SYSTEM = "system"
-PAGES = (PAGE_DASHBOARD, PAGE_NETWORK, PAGE_SYSTEM)
-PAGE_TITLES = {PAGE_DASHBOARD: "Dashboard", PAGE_NETWORK: "Network", PAGE_SYSTEM: "System"}
+PAGE_LAMP = "lamp"
+PAGES = (PAGE_DASHBOARD, PAGE_NETWORK, PAGE_SYSTEM, PAGE_LAMP)
+PAGE_TITLES = {PAGE_DASHBOARD: "Dashboard", PAGE_NETWORK: "Network", PAGE_SYSTEM: "System", PAGE_LAMP: "Lamp"}
 
 # Same palette as upstream display._WD_COLORS (used when disp has no _wd_c).
 COLORS = {
@@ -94,7 +95,7 @@ PP_AVATAR_COL_W = 148
 CFG_PAGE_TIMEOUT = "fb_page_timeout_s"      # seconds before Network/System return to Dashboard; 0 = stay
 CFG_PAGE_GPIO = "fb_page_key_gpio"          # BCM pin for a "next page" button to GND; -1 = off
 CFG_PAGE_TOUCH = "fb_page_touch"            # tap the touchscreen = next page
-DEFAULT_PAGE_TIMEOUT = 60
+DEFAULT_PAGE_TIMEOUT = 120
 DEFAULT_PAGE_GPIO = 13                      # KEY3 "next page" in Ragnar's 4-key layout; 5 = swap, 6 = flip
 TRIGGER_FILE = "/tmp/ragnar-fb-next-page"   # `touch` it = next page (no hardware needed)
 
@@ -229,6 +230,101 @@ def _read(path, default=""):
             return fh.read()
     except OSError:
         return default
+
+
+# ---------------------------------------------------------------- lamp facts
+# Home appliance first: Corner Lamp bridge health, cached off the paint path.
+_LAMP_CACHE = {"at": 0.0, "data": {"ok": False, "known": False}, "busy": False}
+_LAMP_LOCK = threading.Lock()
+LAMP_TTL_S = 30.0
+
+def _lamp_facts():
+    data = {"ok": False, "known": True, "bridge": False, "matter": False,
+            "bt_held": None, "last": "", "pairing_age_s": None}
+    try:
+        out = _run(["docker", "inspect", "-f", "{{.State.Running}}", "matter-lamp"], timeout=2.5).strip()
+        data["bridge"] = out == "true"
+        if not out:
+            data["bridge"] = _run(["systemctl", "is-active", "matter-lamp"], timeout=2.5).strip() == "active"
+    except Exception:
+        pass
+    try:
+        ss = _run(["ss", "-lun"], timeout=2.5)
+        data["matter"] = ":5541" in ss
+    except Exception:
+        pass
+    data["ok"] = bool(data["bridge"] and data["matter"])
+    try:
+        info = _run(["bluetoothctl", "info", "BE:28:0C:00:9A:CF"], timeout=2.5)
+        if "Connected:" in info:
+            data["bt_held"] = "Connected: yes" in info
+    except Exception:
+        pass
+    try:
+        logs = _run(["docker", "logs", "--tail", "80", "matter-lamp"], timeout=3.0)
+        # docker logs writes to stderr too; _run only returns stdout, so this is best-effort.
+        for line in reversed(logs.splitlines()):
+            if "Corner Lamp" in line:
+                data["last"] = line.strip()[-64:]
+                break
+    except Exception:
+        pass
+    if not data["last"]:
+        try:
+            r = subprocess.run(["docker", "logs", "--tail", "80", "matter-lamp"],
+                               capture_output=True, text=True, timeout=3.0)
+            for line in reversed((r.stdout + r.stderr).splitlines()):
+                if "Corner Lamp" in line and ("->" in line or "rgb" in line or "level" in line):
+                    data["last"] = line.strip()[-64:]
+                    break
+        except Exception:
+            pass
+    try:
+        mt = os.path.getmtime(os.path.expanduser("~/matter-lamp-data"))
+        data["pairing_age_s"] = max(0, int(time.time() - mt))
+    except OSError:
+        pass
+    return data
+
+def lamp_status():
+    """Cached lamp facts; refreshes on a background thread, never blocks paint."""
+    now = time.monotonic()
+    with _LAMP_LOCK:
+        stale = now - _LAMP_CACHE["at"] > LAMP_TTL_S
+        if stale and not _LAMP_CACHE["busy"]:
+            _LAMP_CACHE["busy"] = True
+            threading.Thread(target=_lamp_refresh, daemon=True).start()
+        return dict(_LAMP_CACHE["data"])
+
+def _lamp_refresh():
+    try:
+        data = _lamp_facts()
+    except Exception:
+        data = {"ok": False, "known": True, "bridge": False, "matter": False,
+                "bt_held": None, "last": "", "pairing_age_s": None}
+    with _LAMP_LOCK:
+        _LAMP_CACHE["data"] = data
+        _LAMP_CACHE["at"] = time.monotonic()
+        _LAMP_CACHE["busy"] = False
+
+def _draw_lamp_pill(disp, draw, x, cy, rgb=True):
+    """Dot + LAMP OK/DOWN pill, left edge x, centred cy. Returns right edge."""
+    st = lamp_status()
+    ok = bool(st.get("ok"))
+    known = bool(st.get("known"))
+    label = "LAMP OK" if ok else ("LAMP DOWN" if known else "LAMP ?")
+    f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    w = int(f.getlength(label) + 30)
+    col = (90, 235, 130) if ok else ((255, 95, 85) if known else (146, 152, 166))
+    if rgb:
+        _rrect(draw, (x, cy - 10, x + w, cy + 10), 8, fill=(18, 17, 22), outline=col, width=1)
+        draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), fill=col)
+        draw.text((x + 21, cy), label, font=f, fill=(238, 238, 230), anchor="lm")
+    else:
+        _rrect(draw, (x, cy - 10, x + w, cy + 10), 8, outline=1, width=1)
+        draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), fill=1)
+        draw.text((x + 21, cy), label, font=f, fill=1, anchor="lm")
+    return x + w
 
 
 def _default_gateway():
@@ -711,7 +807,7 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
     net = net or {}
     hdr = hdr or {}
     inset = PP_AVATAR_INSET
-    f = _font(disp, "ArialB.TTF", 13)
+    f = _font(disp, "ArialB.TTF", 15)
     ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
     ip = net.get("lan_ip") or ""
     url = f"{ip}:8000" if ip else "no network"
@@ -725,7 +821,7 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
         left_x = inset
         if show_tailscale:
             chip = "TS" if ts_on else "TS—"
-            chip_f = _font(disp, "ArialB.TTF", 11)
+            chip_f = _font(disp, "ArialB.TTF", 12)
             cw = int(chip_f.getlength(chip) + 10)
             _rrect(draw, (inset, y - 8, inset + cw, y + 8), 5,
                    fill=_c(disp, draw, "good" if ts_on else "bad"))
@@ -734,6 +830,7 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
             left_x = inset + cw + 8
         if not hide_url:
             draw.text((left_x, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
+        _draw_lamp_pill(disp, draw, left_x + (int(f.getlength(url)) + 12 if not hide_url else 0), y, rgb=getattr(draw, "mode", "RGB") == "RGB")
         right = f"{pg}    {stamp}"
         draw.text((W - inset, y), right, font=f, fill=dim, anchor="rm")
         draw.line((inset, bot, W - inset, bot), fill=_c(disp, draw, "frame"))
@@ -747,7 +844,7 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
     left2 = inset
     if show_tailscale:
         chip = "TS" if ts_on else "TS—"
-        chip_f = _font(disp, "ArialB.TTF", 11)
+        chip_f = _font(disp, "ArialB.TTF", 12)
         cw = int(chip_f.getlength(chip) + 10)
         _rrect(draw, (inset, y2 - 8, inset + cw, y2 + 8), 5,
                fill=_c(disp, draw, "good" if ts_on else "bad"))
@@ -758,6 +855,7 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
     rgb_bar = getattr(draw, "mode", "RGB") == "RGB"
     bright = PORTRAIT_FOOTER_TEXT if rgb_bar else _c(disp, draw, "ink")
     draw.text((left2, y2), clip_text(f, ssid, W // 2 - left2), font=f, fill=bright, anchor="lm")
+    _draw_lamp_pill(disp, draw, W // 2 - 44, y1, rgb=rgb_bar)
     draw_page_dots(draw, W - inset, y2, idx, len(PAGES), bright if rgb_bar else ink,
                    PORTRAIT_DOT_OFF if rgb_bar else dim)
     draw.line((inset, bot, W - inset, bot), fill=_c(disp, draw, "frame"))
@@ -1057,7 +1155,7 @@ PORTRAIT_QUIET_FILL = (12, 13, 16)
 # chips are no longer tiny and muted. They sit side by side on one line in
 # the bottom block at one size: the state chip is filled, the mode chip is an
 # outline, so they differ without relying on colour alone. Modest, not huge.
-PORTRAIT_CHIP_METRICS = (11, 9, 10, 6, 6)   # font, min font, pad, extra h, radius (= CHIP_COMPACT)
+PORTRAIT_CHIP_METRICS = (12, 10, 10, 6, 6)   # font, min font, pad, extra h, radius (= CHIP_COMPACT)
 PORTRAIT_CHIP_H = 15                         # drawn pill height for those metrics (font + extra - 2)
 PORTRAIT_CHIP_GAP = 6
 # Footer text that used to be dim grey (SSID, page label): same brightness as
@@ -1632,9 +1730,9 @@ def _draw_quiet_badge(disp, draw, label, right, top, max_w, rgb):
 
 
 PORTRAIT_UNIFIED_FOOTER_H = 46   # 2-row unified bottom block (portrait dashboard): network row, divider, status row
-PAGE_DOT = 6                    # filled (current page) dot diameter
-PAGE_RING = 8                   # hollow ring for the other pages (each dot takes one PAGE_RING slot)
-PAGE_DOT_GAP = 4
+PAGE_DOT = 8                    # filled (current page) dot diameter
+PAGE_RING = 10                  # hollow ring for the other pages (each dot takes one PAGE_RING slot)
+PAGE_DOT_GAP = 5
 PORTRAIT_DOT_OFF = (146, 154, 166)
 # Portrait dashboard stats: open sections (no pill grid), 2 columns with a faint centre vertical divider.
 #   FINDINGS: Alive/Known, Ports/Vulns, Loot/Creds
@@ -1728,7 +1826,7 @@ def draw_portrait_unified_footer(disp, draw, W, H, page, net, hdr, rgb, state_la
     inset = PP_AVATAR_INSET
     top = H - PORTRAIT_UNIFIED_FOOTER_H
     draw.line((inset, top, W - inset, top), fill=_c(disp, draw, "frame"))
-    f = _font(disp, "ArialB.TTF", 13)
+    f = _font(disp, "ArialB.TTF", 15)
     ink, dim = _c(disp, draw, "ink"), _c(disp, draw, "dim")
     bright = PORTRAIT_FOOTER_TEXT if rgb else ink
     ip = net.get("lan_ip") or ""
@@ -1743,7 +1841,7 @@ def draw_portrait_unified_footer(disp, draw, W, H, page, net, hdr, rgb, state_la
     dots_left = draw_page_dots(draw, W - inset - stamp_w - 10, y1, idx, len(PAGES),
                                ink if not rgb else bright, PORTRAIT_DOT_OFF if rgb else dim)
     ts_on = bool(net.get("tailscale_ip"))
-    chip_f = _font(disp, "ArialB.TTF", 11)
+    chip_f = _font(disp, "ArialB.TTF", 12)
     url_w = f.getlength(url)
     left1 = inset
     # Say "Tailscale" in full when it fits beside the whole URL. If it does not, an up badge is
@@ -2132,15 +2230,18 @@ def _vikingc_ornaments(disp, image, W, H):
     image.paste(base.convert(image.mode))
 
 
-def _vikingc_dots(draw, cx, cy, active_idx, total=3):
-    sp = 11
+def _vikingc_dots(draw, cx, cy, active_idx, total=4):
+    sp = 15
     start = cx - ((total - 1) * sp) / 2.0
     for i in range(total):
         x = start + i * sp
         if i == active_idx:
-            draw.ellipse((x - 3.5, cy - 3.5, x + 3.5, cy + 3.5), fill=VIKINGC_GOLD)
+            draw.ellipse((x - 5, cy - 5, x + 5, cy + 5), fill=VIKINGC_GOLD)
         else:
-            draw.ellipse((x - 3, cy - 3, x + 3, cy + 3), outline=VIKINGC_DOT_OFF, width=1)
+            draw.ellipse((x - 4.5, cy - 4.5, x + 4.5, cy + 4.5), outline=VIKINGC_DOT_OFF, width=1)
+    # tap hint chevron: tap anywhere for next page
+    hx = start + (total - 1) * sp + 14
+    draw.line((hx, cy - 5, hx + 6, cy, hx, cy + 5), fill=VIKINGC_DIM, width=2)
 
 
 def _vikingc_short_name(disp):
@@ -2156,9 +2257,8 @@ def _vikingc_footer(disp, draw, W, H, page_idx, hdr, net):
     """Network/System footer: FREYDIS left, dots centre, Wi-Fi bars + battery right."""
     hdr = hdr or {}
     net = net or {}
-    f = _font(disp, "Viking.TTF", 14, fallback="Arial.ttf")
-    draw.text((48, 462), clip_text(f, _vikingc_short_name(disp), 100), font=f, fill=VIKINGC_GOLD, anchor="lm")
-    _vikingc_dots(draw, W // 2, 462, page_idx)
+    _draw_lamp_pill(disp, draw, 36, 462, rgb=True)
+    _vikingc_dots(draw, W // 2, 462, page_idx, len(PAGES))
     ssid = hdr.get("ssid") or net.get("ssid") or ""
     lvl = wifi_level(hdr.get("dbm"))
     if lvl is None and ssid:
@@ -2441,14 +2541,17 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
             accent = _vikingc_color(tints.get(key, "ink"))
             if key == "datanbr":
                 accent = (255, 190, 70)  # preview amber for the loot count
-            _vikingc_symbol(disp, image, draw, icon, cx, cy - 9, 22, accent)
+            _vikingc_symbol(disp, image, draw, icon, cx, cy - 14, 20, accent)
             txt = short_stat(stat(key))
             vf = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
             for sz in (14, 13, 12, 11):
                 if vf.getlength(txt) <= 52:
                     break
                 vf = _font(disp, "ArialB.TTF", sz, fallback="Arial.ttf")
-            draw.text((cx, cy + 12), txt, font=vf, fill=accent, anchor="mm")
+            draw.text((cx, cy + 3), txt, font=vf, fill=accent, anchor="mm")
+            lab = {t[0]: t[1] for t in TILES}.get(key, key)
+            draw.text((cx, cy + 17), lab, font=_font(disp, "ArialB.TTF", 12, fallback="Arial.ttf"),
+                      fill=VIKINGC_INK, anchor="mm")
 
     # 4. Recon row at the bottom.
     _rrect(draw, (10, 396, W - 10, 438), 10, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
@@ -2468,10 +2571,17 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
         vw = vf.getlength(val)
         gap_iv = 7
         gx = cx - (iw + gap_iv + vw) / 2.0
-        _vikingc_symbol(disp, image, draw, icon, gx + iw / 2.0, 417, 21, accent)
-        draw.text((gx + iw + gap_iv, 417), val, font=vf, fill=accent, anchor="lm")
+        _vikingc_symbol(disp, image, draw, icon, gx + iw / 2.0, 412, 20, accent)
+        draw.text((gx + iw + gap_iv, 412), val, font=vf, fill=accent, anchor="lm")
+        lab = {t[0]: t[1] for t in TILES}.get(key, key)
+        draw.text((cx, 430), lab, font=_font(disp, "ArialB.TTF", 12, fallback="Arial.ttf"),
+                  fill=VIKINGC_INK, anchor="mm")
 
-    # 5. Centred page dots.
+    # 5. Lamp pill left, centred page dots, clock right (stale-frame detector).
+    _draw_lamp_pill(disp, draw, 36, 462, rgb=True)
+    stamp = _local_now().strftime("%I:%M %p").lstrip("0")
+    draw.text((W - 36, 462), stamp, font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
+              fill=VIKINGC_INK, anchor="rm")
     _vikingc_dots(draw, W // 2, 462, 0, len(PAGES))
     _vikingc_ornaments(disp, image, W, H)
 
@@ -2493,7 +2603,7 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
             sub += f" ({int(dbm)} dBm)"
     else:
         sub += "  •  not on Wi-Fi"
-    sf = _font(disp, "Arial.ttf", 11, fallback="ArialB.TTF")
+    sf = _font(disp, "Arial.ttf", 12, fallback="ArialB.TTF")
     for sz in (10, 9):
         if sf.getlength(sub) <= W - 92:
             break
@@ -2503,10 +2613,10 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
 
     # Primary endpoint card.
     _rrect(draw, (10, 98, W - 10, 172), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-    lab_f = _font(disp, "ArialB.TTF", 10, fallback="Arial.ttf")
+    lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
     draw.text((20, 108), "DASHBOARD URL", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    draw.text((W - 20, 108), stamp, font=_font(disp, "Arial.ttf", 11, fallback="ArialB.TTF"),
+    draw.text((W - 20, 108), stamp, font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
               fill=VIKINGC_DIM, anchor="rt")
     ip = facts.get("lan_ip") or ""
     url = f"http://{ip}:8000" if ip else "no network"
@@ -2518,7 +2628,7 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
     draw.text((20, 125), url, font=uf, fill=_c(disp, draw, "b5"), anchor="lt")
     ts_ip = facts.get("tailscale_ip") or ""
     ts_on = bool(ts_ip)
-    pill_f = _font(disp, "ArialB.TTF", 11, fallback="Arial.ttf")
+    pill_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
     pill = "Tailscale UP" if ts_on else "Tailscale DOWN"
     pw = pill_f.getlength(pill) + 40  # preview pill is (20, 149, 124, 166)
     _rrect(draw, (20, 149, 20 + pw, 166), 6, fill=_c(disp, draw, "good" if ts_on else "bad"))
@@ -2588,11 +2698,11 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     ip = net.get("lan_ip") or facts.get("lan_ip") or ""
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
     sub = f"{ip}:8000  •  {stamp}" if ip else f"no network  •  {stamp}"
-    draw.text((W / 2, 55), sub, font=_font(disp, "Arial.ttf", 11, fallback="ArialB.TTF"),
+    draw.text((W / 2, 55), sub, font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
               fill=_c(disp, draw, "b5") if ip else VIKINGC_DIM, anchor="mm")
 
-    lab_f = _font(disp, "ArialB.TTF", 10, fallback="Arial.ttf")
-    small_f = _font(disp, "Arial.ttf", 11, fallback="ArialB.TTF")
+    lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    small_f = _font(disp, "Arial.ttf", 12, fallback="ArialB.TTF")
     temp = facts.get("cpu_temp_c")
     load = facts.get("load") or (0.0, 0.0, 0.0)
     cpus = max(1, int(facts.get("cpus") or 1))
@@ -2609,7 +2719,7 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     t = temp or 0
     t_word, t_tint = ("HOT", "bad") if t >= 75 else (("WARM", "warn") if t >= 65 else ("OK", "good"))
     t_col = _c(disp, draw, t_tint)
-    ok_f = _font(disp, "ArialB.TTF", 11, fallback="Arial.ttf")
+    ok_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
     bw_ok = max(34, ok_f.getlength(t_word) + 14)
     _rrect(draw, (96, 131, 96 + bw_ok, 151), 6, fill=(20, 56, 32) if t_tint == "good" else VIKINGC_CARD,
            outline=t_col, width=1)
@@ -2932,7 +3042,7 @@ def render_network(disp, image, draw, W, H, facts=None, hdr=None):
     draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
     status_bot = draw_status_bar(disp, draw, W, H, PAGE_NETWORK, facts, hdr, hide_url=True)
     title_top = draw_title_bar(disp, image, draw, W, H, subtitle="NETWORK", hdr=hdr)
-    label_f = _font(disp, "Arial.ttf", 13)
+    label_f = _font(disp, "Arial.ttf", 14)
     value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
     big_f = _font(disp, "ArialB.TTF", 22 if W < H else 24)
     y = status_bot + 8
@@ -3080,7 +3190,7 @@ def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
     draw.rectangle((0, 0, W, H), fill=COLORS["bg"])
     status_bot = draw_status_bar(disp, draw, W, H, PAGE_SYSTEM, net, hdr)
     title_top = draw_title_bar(disp, image, draw, W, H, subtitle="SYSTEM", hdr=hdr)
-    label_f = _font(disp, "Arial.ttf", 13)
+    label_f = _font(disp, "Arial.ttf", 14)
     value_f = _font(disp, "ArialB.TTF", 17 if W >= H else 16)
     y = status_bot + 10
     footer_top = title_top  # body ends above the bottom title bar
@@ -3153,6 +3263,80 @@ def render_system(disp, image, draw, W, H, facts=None, hdr=None, net=None):
 
 
 
+def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
+    """Lamp page: home appliance first. Big ONLINE/OFFLINE, bridge, Matter,
+    Bluetooth held/free, last command, pairing age, Pi temp."""
+    facts = facts or {}
+    hdr = hdr or {}
+    net = net or {}
+    rgb = getattr(image, "mode", "1") == "RGB"
+    st = lamp_status()
+    ok = bool(st.get("ok"))
+    draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
+    if W < H and rgb:
+        draw.text((W / 2, 10), "LAMP", font=_font(disp, "Viking.TTF", 20, fallback="Arial.ttf"),
+                  fill=VIKINGC_GOLD, anchor="mt")
+        stamp = _local_now().strftime("%I:%M %p").lstrip("0")
+        _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        draw.text((W / 2, 55), f"Corner Lamp  -  {stamp}",
+                  font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
+                  fill=VIKINGC_INK, anchor="mm")
+        # Hero state
+        _rrect(draw, (10, 98, W - 10, 190), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        col = _c(disp, draw, "good") if ok else _c(disp, draw, "bad")
+        draw.ellipse((28, 122, 52, 146), fill=col)
+        draw.text((64, 134), "ONLINE" if ok else "OFFLINE",
+                  font=_font(disp, "ArialB.TTF", 30, fallback="Arial.ttf"), fill=col, anchor="lm")
+        draw.text((28, 168), "Alexa bridge ready" if ok else "Check Pi, lamp power, Magic Lantern app closed",
+                  font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="lm")
+        # Detail rows
+        bt = st.get("bt_held")
+        bt_txt = "held (app connected?)" if bt else ("free" if bt is False else "unknown")
+        age = st.get("pairing_age_s")
+        age_txt = fmt_duration(age) + " ago" if age is not None else "unknown"
+        temp = facts.get("cpu_temp_c")
+        rows = (
+            ("Bridge", "running" if st.get("bridge") else "down", "good" if st.get("bridge") else "bad"),
+            ("Matter 5541", "listening" if st.get("matter") else "silent", "good" if st.get("matter") else "bad"),
+            ("Bluetooth", bt_txt, "warn" if bt else "ink"),
+            ("Pairing data", age_txt, "ink"),
+            ("Pi temp", f"{temp:.0f}\u00b0C" if temp is not None else "?", "ink"),
+        )
+        _rrect(draw, (10, 202, W - 10, 366), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        y = 222
+        lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+        val_f = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
+        for lab, val, tn in rows:
+            draw.text((22, y), lab.upper(), font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lm")
+            c = VIKINGC_INK if tn == "ink" else _c(disp, draw, tn)
+            draw.text((W - 22, y), clip_text(val_f, val, 150), font=val_f, fill=c, anchor="rm")
+            y += 30
+        # Last command strip
+        _rrect(draw, (10, 378, W - 10, 438), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+        draw.text((22, 390), "LAST COMMAND", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+        last = st.get("last") or "none seen yet"
+        draw.text((22, 410), clip_text(val_f, last, W - 44), font=val_f, fill=VIKINGC_INK, anchor="lt")
+        _vikingc_footer(disp, draw, W, H, 3, hdr, net)
+        _vikingc_ornaments(disp, image, W, H)
+        return
+    # Landscape / mono fallback
+    inset = PP_AVATAR_INSET
+    status_bot = draw_status_bar(disp, draw, W, H, PAGE_LAMP, net, hdr)
+    title_top = draw_title_bar(disp, image, draw, W, H, subtitle="LAMP", hdr=hdr)
+    col = _c(disp, draw, "good") if ok else _c(disp, draw, "bad")
+    draw.text((inset, status_bot + 16), "ONLINE" if ok else "OFFLINE",
+              font=_font(disp, "ArialB.TTF", 30, fallback="Arial.ttf"), fill=col)
+    bt = st.get("bt_held")
+    rows = [
+        ("Bridge", "running" if st.get("bridge") else "down", "good" if st.get("bridge") else "bad"),
+        ("Matter 5541", "listening" if st.get("matter") else "silent", "good" if st.get("matter") else "bad"),
+        ("Bluetooth", "held" if bt else ("free" if bt is False else "unknown"), "ink"),
+        ("Last", st.get("last") or "none seen yet", "ink"),
+    ]
+    _draw_rows(disp, draw, rows, inset, W - inset, status_bot + 64, 24, 110,
+               _font(disp, "Arial.ttf", 14), _font(disp, "ArialB.TTF", 15))
+
+
 def paint_key(disp, page, W, H, facts_cache=None):
     """Compact fingerprint of what the glass would show this frame.
 
@@ -3191,6 +3375,7 @@ def paint_key(disp, page, W, H, facts_cache=None):
         int(sysf.get("uptime_s") or 0) // 60,  # minute buckets
         # selected Freydis frame, so a pose/expression change (every 2-8 s) redraws
         _vikingc_frame_name(sd) if (int(W), int(H)) == tuple(PORTRAIT) else None,
+        tuple(sorted((k, str(v)) for k, v in lamp_status().items())),
     )
 
 
@@ -3201,6 +3386,9 @@ def render_page(disp, page, image, draw, W, H, facts_cache=None):
     if page == PAGE_SYSTEM:
         facts = facts_cache.get("system") if facts_cache else {}
         return render_system(disp, image, draw, W, H, facts, hdr, net)
+    if page == PAGE_LAMP:
+        facts = facts_cache.get("system") if facts_cache else {}
+        return render_lamp(disp, image, draw, W, H, facts, hdr, net)
     return render_dashboard(disp, image, draw, W, H, facts_cache)
 
 
