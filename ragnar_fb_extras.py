@@ -955,7 +955,8 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
             left_x = inset + cw + 8
         if not hide_url:
             draw.text((left_x, y), url, font=f, fill=_c(disp, draw, "b5") if ip else dim, anchor="lm")
-        _draw_lamp_pill(disp, draw, left_x + (int(f.getlength(url)) + 12 if not hide_url else 0), y, rgb=getattr(draw, "mode", "RGB") == "RGB")
+        if page == PAGE_LAMP:
+            _draw_lamp_pill(disp, draw, left_x + (int(f.getlength(url)) + 12 if not hide_url else 0), y, rgb=getattr(draw, "mode", "RGB") == "RGB")
         right = f"{pg}    {stamp}"
         draw.text((W - inset, y), right, font=f, fill=dim, anchor="rm")
         draw.line((inset, bot, W - inset, bot), fill=_c(disp, draw, "frame"))
@@ -980,7 +981,8 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
     rgb_bar = getattr(draw, "mode", "RGB") == "RGB"
     bright = PORTRAIT_FOOTER_TEXT if rgb_bar else _c(disp, draw, "ink")
     draw.text((left2, y2), clip_text(f, ssid, W // 2 - left2), font=f, fill=bright, anchor="lm")
-    _draw_lamp_pill(disp, draw, W // 2 - 44, y1, rgb=rgb_bar)
+    if page == PAGE_LAMP:
+        _draw_lamp_pill(disp, draw, W // 2 - 44, y1, rgb=rgb_bar)
     draw_page_dots(draw, W - inset, y2, idx, len(PAGES), bright if rgb_bar else ink,
                    PORTRAIT_DOT_OFF if rgb_bar else dim)
     draw.line((inset, bot, W - inset, bot), fill=_c(disp, draw, "frame"))
@@ -2441,8 +2443,11 @@ def _vikingc_footer(disp, draw, W, H, page_idx, hdr, net):
     """Network/System footer: FREYDIS left, dots centre, Wi-Fi bars + battery right."""
     hdr = hdr or {}
     net = net or {}
-    _draw_lamp_pill(disp, draw, 8, 462, rgb=True)
-    _vikingc_dots(draw, 168, 462, page_idx, len(PAGES), hint=False)
+    if page_idx == 3:
+        _draw_lamp_pill(disp, draw, 8, 462, rgb=True)
+        _vikingc_dots(draw, 168, 462, page_idx, len(PAGES), hint=False)
+    else:
+        _vikingc_dots(draw, 120, 462, page_idx, len(PAGES), hint=False)
     ssid = hdr.get("ssid") or net.get("ssid") or ""
     lvl = wifi_level(hdr.get("dbm"))
     if lvl is None and ssid:
@@ -2771,12 +2776,11 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
         draw.text((cx, 430), lab, font=_font(disp, "ArialB.TTF", 12, fallback="Arial.ttf"),
                   fill=VIKINGC_INK, anchor="mm")
 
-    # 5. Lamp pill left, centred page dots, clock right (stale-frame detector).
-    _draw_lamp_pill(disp, draw, 8, 462, rgb=True)
+    # 5. Centred page dots, clock right (stale-frame detector). Lamp pill lives on Lamp page only.
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
     draw.text((W - 10, 462), stamp, font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
               fill=VIKINGC_INK, anchor="rm")
-    _vikingc_dots(draw, 182, 462, 0, len(PAGES))
+    _vikingc_dots(draw, 140, 462, 0, len(PAGES))
     _vikingc_ornaments(disp, image, W, H)
 
 
