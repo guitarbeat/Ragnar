@@ -39,6 +39,7 @@ import csv
 import logging
 import threading
 import re
+import time
 import unicodedata
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple, Any
@@ -98,6 +99,7 @@ class DatabaseManager:
         
         self.db_path = db_path
         self.lock = threading.RLock()  # Reentrant lock for nested calls
+        self._last_retention_at = 0.0  # monotonic; see maybe_run_retention_cleanup
         
         # Legacy CSV paths for migration
         self.netkb_csv = os.path.join(self.datadir, 'netkb.csv')
@@ -2533,6 +2535,131 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f"Failed to cleanup old scans: {e}")
             return 0
+
+    # ================================================================
+    # Retention: bound insert-only tables + safe vacuum
+    # ================================================================
+
+    # (table, time column, keep days, max rows kept newest-first)
+    # Time column None = row cap only. scan_findings is bounded through
+    # scan_jobs (ON DELETE CASCADE) plus an orphan sweep below.
+    _RETENTION = (
+        ('scan_history', 'timestamp', 90, 50000),
+        ('wifi_connection_history', 'connection_time', 30, 20000),
+        ('wifi_scan_cache', 'last_seen', 30, 5000),
+        ('wifi_network_analytics', 'last_connection_attempt', 90, 5000),
+    )
+    _TERMINAL_SCAN_STATUSES = ('completed', 'failed', 'cancelled', 'interrupted')
+
+    def run_retention_cleanup(self, scan_days: int = 30,
+                              max_terminal_scans: int = 1000,
+                              vacuum: bool = True) -> Dict[str, int]:
+        """
+        Bound every insert-only table by age and row count, then reclaim
+        space safely. Idempotent; safe to call on a schedule (the shared
+        hourly cleanup worker calls maybe_run_retention_cleanup daily).
+
+        Deletes: scan_history / wifi_* past their keep window or row cap,
+        terminal scan_jobs older than scan_days or beyond the newest
+        max_terminal_scans (findings cascade), orphan scan_findings, and
+        credential_progress rows completed >90 days ago. Live/pending
+        work is never touched. Returns {table: rows_deleted}.
+        """
+        deleted: Dict[str, int] = {}
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                for table, col, days, cap in self._RETENTION:
+                    cutoff = datetime.now() - timedelta(days=days)
+                    cursor.execute(
+                        f"DELETE FROM {table} WHERE {col} IS NOT NULL AND {col} < ?",
+                        (cutoff,))
+                    n = cursor.rowcount or 0
+                    # Row cap: keep the newest `cap` by time column / rowid.
+                    cursor.execute(
+                        f"DELETE FROM {table} WHERE rowid NOT IN "
+                        f"(SELECT rowid FROM {table} ORDER BY {col} DESC, rowid DESC LIMIT ?)",
+                        (cap,))
+                    deleted[table] = n + (cursor.rowcount or 0)
+
+                marks = ','.join('?' * len(self._TERMINAL_SCAN_STATUSES))
+                cutoff = datetime.now() - timedelta(days=scan_days)
+                cursor.execute(
+                    f"DELETE FROM scan_jobs WHERE status IN ({marks}) AND created_at < ?",
+                    (*self._TERMINAL_SCAN_STATUSES, cutoff))
+                n = cursor.rowcount or 0
+                cursor.execute(
+                    f"DELETE FROM scan_jobs WHERE status IN ({marks}) AND scan_id NOT IN "
+                    f"(SELECT scan_id FROM scan_jobs WHERE status IN ({marks}) "
+                    f"ORDER BY created_at DESC LIMIT ?)",
+                    (*self._TERMINAL_SCAN_STATUSES, *self._TERMINAL_SCAN_STATUSES,
+                     max_terminal_scans))
+                deleted['scan_jobs'] = n + (cursor.rowcount or 0)
+
+                cursor.execute(
+                    "DELETE FROM scan_findings WHERE scan_id NOT IN "
+                    "(SELECT scan_id FROM scan_jobs)")
+                deleted['scan_findings_orphans'] = cursor.rowcount or 0
+
+                cutoff = datetime.now() - timedelta(days=90)
+                cursor.execute(
+                    "DELETE FROM credential_progress "
+                    "WHERE completed_at IS NOT NULL AND completed_at < ?", (cutoff,))
+                deleted['credential_progress'] = cursor.rowcount or 0
+                conn.commit()
+            total = sum(deleted.values())
+            if total:
+                logger.info(f"Retention cleanup deleted {total} rows: {deleted}")
+            if vacuum:
+                self._safe_vacuum()
+        except Exception as e:
+            logger.error(f"Retention cleanup failed: {e}")
+        return deleted
+
+    def _safe_vacuum(self) -> bool:
+        """Reclaim free pages without stalling the scanner.
+
+        WAL checkpoint first. Full VACUUM only when the freelist is both
+        large (>1024 pages, ~4 MiB) and >20% of the file, since VACUUM
+        rewrites the DB and briefly blocks writers; otherwise an
+        incremental vacuum (a no-op unless auto_vacuum is on). Runs on
+        its own connection outside any transaction, as VACUUM requires.
+        """
+        conn = None
+        try:
+            with self.lock:
+                conn = sqlite3.connect(self.db_path, timeout=30)
+                conn.execute("PRAGMA busy_timeout=30000")
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                page_count = conn.execute("PRAGMA page_count").fetchone()[0] or 0
+                freelist = conn.execute("PRAGMA freelist_count").fetchone()[0] or 0
+                if freelist > 1024 and page_count and freelist > 0.2 * page_count:
+                    conn.execute("VACUUM")
+                    logger.info(f"Vacuumed DB ({freelist}/{page_count} free pages)")
+                else:
+                    conn.execute("PRAGMA incremental_vacuum(1000)")
+                conn.execute("PRAGMA optimize")
+            return True
+        except Exception as e:
+            logger.warning(f"Safe vacuum skipped: {e}")
+            return False
+        finally:
+            if conn:
+                conn.close()
+
+    def maybe_run_retention_cleanup(self, interval_s: float = 86400) -> bool:
+        """Run retention at most once per interval_s (default daily).
+
+        The first call after startup runs immediately, so a long-lived
+        process that restarts often still bounds its tables. Returns
+        True when a cleanup actually ran.
+        """
+        now = time.monotonic()
+        if self._last_retention_at and now - self._last_retention_at < interval_s:
+            return False
+        self._last_retention_at = now
+        self.run_retention_cleanup()
+        return True
 
     # ================================================================
     # ZAP Target Credentials Methods

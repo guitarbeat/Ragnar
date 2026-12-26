@@ -1,3 +1,6 @@
+# Direct dependencies (ranges). Exact versions running on the Pi are
+# pinned in requirements.lock.txt; installers still use this file so an
+# update never force-downgrades the live environment.
 RPi.GPIO==0.7.1
 spidev==3.5
 Pillow>=10.0.0

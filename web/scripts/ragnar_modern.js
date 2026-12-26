@@ -145,7 +145,7 @@ function displayCredentials(data) {
         const port = CRED_SERVICE_PORTS[r.service] || '—';
         const badge = CRED_SERVICE_COLORS[r.service] || 'bg-slate-700 text-gray-300';
         const pwDisplay = r.password ? `<span class="font-mono">${escapeHtml(r.password)}</span>` : '<span class="text-gray-500 italic">none</span>';
-        const safePw = r.password ? escapeHtml(r.password).replace(/'/g, '&#39;') : '';
+        const safePw = r.password ? escapeOnclickArg(r.password) : '';
         return `<tr class="border-b border-slate-800 hover:bg-slate-800 transition-colors">
             <td class="py-3 px-4 font-mono text-sm whitespace-nowrap">${escapeHtml(r.ip || '—')}</td>
             <td class="py-3 px-4 whitespace-nowrap"><span class="px-2 py-0.5 rounded text-xs font-semibold uppercase ${badge}">${escapeHtml(r.service)}</span></td>
@@ -728,14 +728,15 @@ function getConfigDescription(key) {
 }
 
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (!text) return '';
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-// Escapes a value for safe embedding inside a single-quoted JS string
-// that lives inside an HTML attribute (e.g. onclick="fn('VALUE')").
-// escapeHtml alone does not escape single quotes.
+// Escapes a value for safe embedding in a plain (non-JS) HTML attribute.
+// For a single-quoted JS string inside an attribute (onclick="fn('VALUE')")
+// use escapeOnclickArg instead: the HTML parser decodes character references
+// before the JS runs, so entity-escaping a quote does not keep it inside the
+// JS string.
 function escapeAttr(str) {
     if (str == null) return '';
     return String(str)
@@ -745,6 +746,38 @@ function escapeAttr(str) {
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/`/g, '&#96;');
+}
+
+// Escapes a value for safe embedding inside a single-quoted JS string that
+// lives inside a double-quoted HTML attribute (e.g. onclick="fn('VALUE')").
+// JS-escapes backslash/quote/line breaks first (so they survive HTML entity
+// decoding as JS escapes), then HTML-escapes &, ", <, >.
+function escapeOnclickArg(str) {
+    if (str == null) return '';
+    return String(str)
+        .replace(/\\/g, '\\\\')
+        .replace(/'/g, "\\'")
+        .replace(/\r/g, '\\r')
+        .replace(/\n/g, '\\n')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029')
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+// Returns a URL safe to interpolate into a quoted href attribute: only
+// http/https/mailto/tel and relative URLs pass, anything else (javascript:,
+// data:, vbscript:, ...) becomes '#'. Control characters are stripped first
+// so whitespace/control-obfuscated schemes cannot slip past the check.
+// The result is already HTML-escaped for attribute use.
+function safeUrl(url) {
+    if (url == null) return '#';
+    const cleaned = String(url).replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    const scheme = cleaned.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    if (scheme && !/^(https?|mailto|tel)$/i.test(scheme[1])) return '#';
+    return escapeHtml(cleaned || '#');
 }
 
 function isValidIPv4(ip) {
@@ -2255,7 +2288,7 @@ function _wifiBtRender() {
     const pr = document.getElementById('wifi-bt-pressure');
     if (pr) pr.innerHTML = (i.wifi_channels || []).map(c => {
         const col = _BT_PRESSURE_COLOR[c.level] || '#64748b';
-        return `<span class="px-1.5 py-0.5 rounded" style="background:${col}22;color:${col};border:1px solid ${col}55" title="Estimated BT pressure on Wi-Fi ch ${c.wifi_channel}">ch${c.wifi_channel}: ${c.level}</span>`;
+        return `<span class="px-1.5 py-0.5 rounded" style="background:${col}22;color:${col};border:1px solid ${col}55" title="Estimated BT pressure on Wi-Fi ch ${escapeHtml(String(c.wifi_channel ?? ''))}">ch${escapeHtml(String(c.wifi_channel ?? ''))}: ${escapeHtml(c.level || '')}</span>`;
     }).join('');
     // Device table (strongest first, already sorted server-side)
     const tb = document.getElementById('wifi-bt-tbody');
@@ -2266,17 +2299,17 @@ function _wifiBtRender() {
     }
     tb.innerHTML = d.devices.map(v => {
         const k = _BT_KIND[v.kind] || { c: '#94a3b8', t: v.kind || '?' };
-        const name = v.name || '<span class="text-gray-600">(no name)</span>';
+        const name = v.name ? escapeHtml(v.name) : '<span class="text-gray-600">(no name)</span>';
         const cls = v.major_class ? v.major_class + (v.services && v.services.length ? ` · ${v.services.join(', ')}` : '') : '—';
         const rssi = (v.rssi == null) ? '—' : `${v.rssi}`;
         const rcol = (v.rssi == null) ? '#64748b' : _wifiSignalColor(v.rssi);
         const sel = _wifiState.btSelected === v.mac;
-        return `<tr class="border-b border-slate-800/60 cursor-pointer hover:bg-slate-800/40${sel ? ' bg-sky-500/15' : ''}" onclick="wifiBtSelect('${v.mac}')" title="Click to highlight this device on the spectrum">
-            <td class="py-1 pr-3">${sel ? '<span class="text-sky-400">▸</span> ' : ''}${name}<div class="text-[10px] text-gray-600 font-mono">${v.mac}</div></td>
-            <td class="py-1 pr-3"><span style="color:${k.c}">${k.t}</span>${v.randomized ? ' <span class="text-[9px] text-gray-500">rnd</span>' : ''}</td>
-            <td class="py-1 pr-3">${v.vendor || '—'}</td>
-            <td class="py-1 pr-3">${cls}</td>
-            <td class="py-1 pr-3 text-right font-mono" style="color:${rcol}">${rssi}</td>
+        return `<tr class="border-b border-slate-800/60 cursor-pointer hover:bg-slate-800/40${sel ? ' bg-sky-500/15' : ''}" onclick="wifiBtSelect('${escapeOnclickArg(v.mac)}')" title="Click to highlight this device on the spectrum">
+            <td class="py-1 pr-3">${sel ? '<span class="text-sky-400">▸</span> ' : ''}${name}<div class="text-[10px] text-gray-600 font-mono">${escapeHtml(v.mac || '')}</div></td>
+            <td class="py-1 pr-3"><span style="color:${k.c}">${escapeHtml(k.t)}</span>${v.randomized ? ' <span class="text-[9px] text-gray-500">rnd</span>' : ''}</td>
+            <td class="py-1 pr-3">${escapeHtml(v.vendor || '—')}</td>
+            <td class="py-1 pr-3">${escapeHtml(cls)}</td>
+            <td class="py-1 pr-3 text-right font-mono" style="color:${rcol}">${escapeHtml(rssi)}</td>
         </tr>`;
     }).join('');
 }
@@ -2353,13 +2386,13 @@ function _wifiZbRender() {
         const rssi = (v.rssi == null) ? '—' : `${v.rssi}`;
         const rcol = (v.rssi == null) ? '#64748b' : _wifiSignalColor(v.rssi);
         const pcol = v.proto === 'Thread' ? '#f472b6' : v.proto === 'Zigbee' ? '#fbbf24' : '#94a3b8';
-        return `<tr class="border-b border-slate-800/60 cursor-pointer hover:bg-slate-800/40${sel ? ' bg-amber-500/15' : ''}" onclick="wifiZbSelect('${id}')" title="Click to highlight on the spectrum">
-            <td class="py-1 pr-3">${sel ? '<span class="text-amber-400">▸</span> ' : ''}<span class="font-mono text-[10px]">${id}</span></td>
-            <td class="py-1 pr-3"><span style="color:${pcol}">${v.proto}</span></td>
-            <td class="py-1 pr-3">${v.channel != null ? v.channel : '—'}</td>
-            <td class="py-1 pr-3 font-mono text-[10px]">${v.panid || '—'}</td>
-            <td class="py-1 pr-3">${v.vendor || '—'}</td>
-            <td class="py-1 pr-3 text-right font-mono" style="color:${rcol}">${rssi}</td>
+        return `<tr class="border-b border-slate-800/60 cursor-pointer hover:bg-slate-800/40${sel ? ' bg-amber-500/15' : ''}" onclick="wifiZbSelect('${escapeOnclickArg(id)}')" title="Click to highlight on the spectrum">
+            <td class="py-1 pr-3">${sel ? '<span class="text-amber-400">▸</span> ' : ''}<span class="font-mono text-[10px]">${escapeHtml(id || '')}</span></td>
+            <td class="py-1 pr-3"><span style="color:${pcol}">${escapeHtml(v.proto || '')}</span></td>
+            <td class="py-1 pr-3">${v.channel != null ? escapeHtml(String(v.channel)) : '—'}</td>
+            <td class="py-1 pr-3 font-mono text-[10px]">${escapeHtml(v.panid || '—')}</td>
+            <td class="py-1 pr-3">${escapeHtml(v.vendor || '—')}</td>
+            <td class="py-1 pr-3 text-right font-mono" style="color:${rcol}">${escapeHtml(rssi)}</td>
         </tr>`;
     }).join('');
 }
@@ -2888,7 +2921,7 @@ function _wifiGenBadge(std) {
         'Wi-Fi 5': '#60a5fa', 'Wi-Fi 4': '#94a3b8', 'legacy': '#f87171' };
     if (!std) return '';
     const c = map[std] || '#94a3b8';
-    return `<span class="text-[9px] px-1 rounded ml-1 align-middle" style="background:${c}22;color:${c};border:1px solid ${c}66">${std.replace('Wi-Fi ', 'Wi‑Fi ')}</span>`;
+    return `<span class="text-[9px] px-1 rounded ml-1 align-middle" style="background:${c}22;color:${c};border:1px solid ${c}66">${escapeHtml(std.replace('Wi-Fi ', 'Wi‑Fi '))}</span>`;
 }
 
 function _wifiSecBadges(a) {
@@ -2924,11 +2957,11 @@ function wifiRenderChanges() {
     const c = (_wifiState.data && _wifiState.data.changes) || {};
     const chips = [];
     (c.new_aps || []).forEach(a =>
-        chips.push(`<span class="px-2 py-1 rounded bg-emerald-600/20 text-emerald-300 border border-emerald-700/50" title="${a.bssid}">＋ new: ${a.ssid || '<hidden>'} <span class="opacity-60">${a.band}G ch${a.channel} ${a.signal}dBm</span></span>`));
+        chips.push(`<span class="px-2 py-1 rounded bg-emerald-600/20 text-emerald-300 border border-emerald-700/50" title="${escapeHtml(a.bssid || '')}">＋ new: ${a.ssid ? escapeHtml(a.ssid) : '<hidden>'} <span class="opacity-60">${escapeHtml(String(a.band ?? ''))}G ch${escapeHtml(String(a.channel ?? ''))} ${escapeHtml(String(a.signal ?? ''))}dBm</span></span>`));
     (c.gone_aps || []).forEach(a =>
-        chips.push(`<span class="px-2 py-1 rounded bg-slate-700/40 text-slate-400 border border-slate-600/50" title="${a.bssid}">－ gone: ${a.ssid || '<hidden>'}</span>`));
+        chips.push(`<span class="px-2 py-1 rounded bg-slate-700/40 text-slate-400 border border-slate-600/50" title="${escapeHtml(a.bssid || '')}">－ gone: ${a.ssid ? escapeHtml(a.ssid) : '<hidden>'}</span>`));
     (c.weakened || []).forEach(a =>
-        chips.push(`<span class="px-2 py-1 rounded bg-amber-600/20 text-amber-300 border border-amber-700/50" title="${a.bssid} — ${a.drop}dB below its peak ${a.rssi_max}dBm">▼ weakened: ${a.ssid || '<hidden>'} <span class="opacity-60">${a.signal}dBm (−${a.drop})</span></span>`));
+        chips.push(`<span class="px-2 py-1 rounded bg-amber-600/20 text-amber-300 border border-amber-700/50" title="${escapeHtml(a.bssid || '')} — ${escapeHtml(String(a.drop ?? ''))}dB below its peak ${escapeHtml(String(a.rssi_max ?? ''))}dBm">▼ weakened: ${a.ssid ? escapeHtml(a.ssid) : '<hidden>'} <span class="opacity-60">${escapeHtml(String(a.signal ?? ''))}dBm (−${escapeHtml(String(a.drop ?? ''))})</span></span>`));
     el.innerHTML = chips.length
         ? `<span class="text-gray-500 self-center mr-1">Since last scan:</span>${chips.join('')}`
         : '';
@@ -2989,19 +3022,19 @@ function wifiRenderTable() {
         // in the prebuilt tailwind.css). Selection wins the left bar; WIDS red beats amber.
         const rowCls = isSel ? '' : 'hover:bg-slate-800/40' + (flagged ? ' border-l-2 border-l-red-500' : issue ? ' border-l-2 border-l-amber-500' : '');
         const rowStyle = isSel ? ' style="background-color:rgba(2,132,199,0.25);border-left:3px solid rgb(56,189,248)"' : '';
-        const snr = a.snr != null ? `<span class="text-[10px] text-gray-500"> ${a.snr}dB</span>` : '';
+        const snr = a.snr != null ? `<span class="text-[10px] text-gray-500"> ${escapeHtml(String(a.snr))}dB</span>` : '';
         const rate = (a.nss ? a.nss + 'ss' : '') + (a.max_phy_mbps ? ' ' + (a.max_phy_mbps >= 1000 ? (a.max_phy_mbps / 1000).toFixed(1) + 'G' : a.max_phy_mbps + 'M') : '');
         const marker = isSel ? '<span style="color:rgb(56,189,248)" class="mr-0.5" title="selected — modelled in Signal Radius">►</span>' : '';
-        return `<tr class="border-b border-slate-800/50 cursor-pointer ${rowCls}"${rowStyle} onclick="wifiSelectAp('${a.bssid}')">
-            <td class="py-1 pr-2 whitespace-nowrap">${marker}${issue ? '<span title="' + a.security_findings.join('; ') + '" class="text-amber-400">⚠</span> ' : ''}${(a.ssid || '<span class=\'text-gray-500 italic\'>hidden</span>')}${_wifiGenBadge(a.standard)}${a.is_new ? ' <span class="text-[9px] px-1 rounded bg-emerald-600/30 text-emerald-300 align-middle" title="first seen this session">NEW</span>' : ''}${flagged ? ' <span class="text-[9px] px-1 rounded bg-red-600/30 text-red-300 align-middle" title="flagged by WiFi Defense">⚠ WIDS</span>' : ''}${a.dfs ? ' <span title="DFS/radar" style="color:#a78bfa">◆</span>' : ''}<div class="text-[10px] text-gray-600 font-mono">${a.bssid}${a.seen_count > 1 ? ' <span class="text-gray-700">·seen ' + a.seen_count + '×</span>' : ''}</div></td>
-            <td class="py-1 pr-2 text-xs text-gray-400 whitespace-nowrap">${a.vendor || '—'}</td>
-            <td class="py-1 pr-2"><span style="color:${_WIFI_BAND_COLOR[a.band]}">${a.band}</span></td>
-            <td class="py-1 pr-2">${a.channel}</td>
-            <td class="py-1 pr-2">${a.width}M</td>
-            <td class="py-1 pr-2 text-xs whitespace-nowrap">${rate || '—'}</td>
-            <td class="py-1 pr-2 whitespace-nowrap"><span style="color:${_wifiSignalColor(a.signal)}">${a.signal}</span>${snr}<span style="display:inline-block;height:6px;width:${bar}px;max-width:50px;background:${_wifiSignalColor(a.signal)};border-radius:2px;margin-left:4px"></span>${_wifiSparkline(a.rssi_history)}</td>
-            <td class="py-1 pr-2 text-xs whitespace-nowrap ${a.security === 'Open' ? 'text-red-400' : 'text-gray-300'}">${a.security}${_wifiSecBadges(a)}</td>
-            <td class="py-1 pr-2">${a.channel_util == null ? '—' : a.channel_util + '%'}</td>
+        return `<tr class="border-b border-slate-800/50 cursor-pointer ${rowCls}"${rowStyle} onclick="wifiSelectAp('${escapeOnclickArg(a.bssid)}')">
+            <td class="py-1 pr-2 whitespace-nowrap">${marker}${issue ? '<span title="' + escapeHtml(a.security_findings.join('; ')) + '" class="text-amber-400">⚠</span> ' : ''}${(a.ssid ? escapeHtml(a.ssid) : '<span class=\'text-gray-500 italic\'>hidden</span>')}${_wifiGenBadge(a.standard)}${a.is_new ? ' <span class="text-[9px] px-1 rounded bg-emerald-600/30 text-emerald-300 align-middle" title="first seen this session">NEW</span>' : ''}${flagged ? ' <span class="text-[9px] px-1 rounded bg-red-600/30 text-red-300 align-middle" title="flagged by WiFi Defense">⚠ WIDS</span>' : ''}${a.dfs ? ' <span title="DFS/radar" style="color:#a78bfa">◆</span>' : ''}<div class="text-[10px] text-gray-600 font-mono">${escapeHtml(a.bssid || '')}${a.seen_count > 1 ? ' <span class="text-gray-700">·seen ' + escapeHtml(String(a.seen_count)) + '×</span>' : ''}</div></td>
+            <td class="py-1 pr-2 text-xs text-gray-400 whitespace-nowrap">${escapeHtml(a.vendor || '—')}</td>
+            <td class="py-1 pr-2"><span style="color:${_WIFI_BAND_COLOR[a.band]}">${escapeHtml(String(a.band ?? ''))}</span></td>
+            <td class="py-1 pr-2">${escapeHtml(String(a.channel ?? ''))}</td>
+            <td class="py-1 pr-2">${escapeHtml(String(a.width ?? ''))}M</td>
+            <td class="py-1 pr-2 text-xs whitespace-nowrap">${escapeHtml(rate || '—')}</td>
+            <td class="py-1 pr-2 whitespace-nowrap"><span style="color:${_wifiSignalColor(a.signal)}">${escapeHtml(String(a.signal ?? ''))}</span>${snr}<span style="display:inline-block;height:6px;width:${bar}px;max-width:50px;background:${_wifiSignalColor(a.signal)};border-radius:2px;margin-left:4px"></span>${_wifiSparkline(a.rssi_history)}</td>
+            <td class="py-1 pr-2 text-xs whitespace-nowrap ${a.security === 'Open' ? 'text-red-400' : 'text-gray-300'}">${escapeHtml(a.security || '')}${_wifiSecBadges(a)}</td>
+            <td class="py-1 pr-2">${a.channel_util == null ? '—' : escapeHtml(String(a.channel_util)) + '%'}</td>
         </tr>`;
     }).join('');
 }
@@ -3015,13 +3048,13 @@ function wifiRenderNets() {
     const el = document.getElementById('wifi-nets-view');
     document.getElementById('wifi-ap-count').textContent = `(${nets.length} networks · ${d.groups.device_count} devices)`;
     el.innerHTML = nets.map(n => `<div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-800/50">
-        <div class="min-w-0"><span class="font-medium">${n.ssid}</span>${_wifiGenBadge(n.standard)}
-            <div class="text-[10px] text-gray-500">${n.vendor || ''}</div></div>
+        <div class="min-w-0"><span class="font-medium">${escapeHtml(n.ssid || '')}</span>${_wifiGenBadge(n.standard)}
+            <div class="text-[10px] text-gray-500">${escapeHtml(n.vendor || '')}</div></div>
         <div class="flex items-center gap-3 text-xs text-gray-400 shrink-0">
-            <span>${n.bands.map(b => `<span style="color:${_WIFI_BAND_COLOR[b]}">${b}</span>`).join(' ')} GHz</span>
-            <span>${n.ap_count} AP${n.ap_count > 1 ? 's' : ''}</span>
-            <span>${n.security}</span>
-            <span style="color:${_wifiSignalColor(n.best_signal)}">${n.best_signal}dBm</span>
+            <span>${n.bands.map(b => `<span style="color:${_WIFI_BAND_COLOR[b]}">${escapeHtml(String(b))}</span>`).join(' ')} GHz</span>
+            <span>${escapeHtml(String(n.ap_count ?? ''))} AP${n.ap_count > 1 ? 's' : ''}</span>
+            <span>${escapeHtml(n.security || '')}</span>
+            <span style="color:${_wifiSignalColor(n.best_signal)}">${escapeHtml(String(n.best_signal ?? ''))}dBm</span>
         </div></div>`).join('') || '<div class="py-4 text-center text-gray-500">No networks.</div>';
 }
 
@@ -3039,7 +3072,7 @@ function wifiExportCsv() {
     a.click(); URL.revokeObjectURL(url);
 }
 
-function _esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function _esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
 // ---- Report section builders for the printable WiFi survey report ----------
 // Light-theme markup (own CSS in the print window — no Tailwind), so these emit
@@ -3821,17 +3854,17 @@ function _wifiFsRenderList() {
         const flagged = _wifiState.flagged && _wifiState.flagged.bssid === a.bssid;
         const bar = a.signal == null ? 0 : Math.max(4, Math.min(50, (a.signal + 100) / 70 * 50));
         const rate = a.max_phy_mbps ? (a.max_phy_mbps >= 1000 ? (a.max_phy_mbps / 1000).toFixed(1) + 'G' : a.max_phy_mbps + 'M') : '—';
-        return `<tr data-b="${a.bssid}" class="${sel ? 'sel' : ''}" onclick="wifiSelectAp('${a.bssid}')"
-            onmouseenter="_wifiFsHoverRow('${a.bssid}')" onmouseleave="_wifiFsHoverRow(null)">
+        return `<tr data-b="${escapeHtml(a.bssid || '')}" class="${sel ? 'sel' : ''}" onclick="wifiSelectAp('${escapeOnclickArg(a.bssid)}')"
+            onmouseenter="_wifiFsHoverRow('${escapeOnclickArg(a.bssid)}')" onmouseleave="_wifiFsHoverRow(null)">
             <td>${issue ? '<span style="color:#fbbf24" title="' + _esc(a.security_findings.join('; ')) + '">⚠</span> ' : ''}${flagged ? '<span style="color:#f87171" title="flagged by WiFi Defense">🛡</span> ' : ''}${_esc(a.ssid) || '<i style="color:#64748b">hidden</i>'}${_wifiGenBadge(a.standard)}${a.is_new ? ' <span class="wifi-fs-tag" style="color:#6ee7b7;border-color:#065f46">NEW</span>' : ''}
                 <div style="font-family:ui-monospace,monospace;font-size:10px;color:#475569">${_esc(a.bssid)}</div></td>
             <td style="color:#94a3b8">${_esc(a.vendor) || '—'}</td>
-            <td style="color:${_WIFI_BAND_COLOR[a.band]}">${a.band}</td>
-            <td>${a.channel}${a.dfs ? ' <span style="color:#a78bfa" title="DFS/radar">◆</span>' : ''}</td>
-            <td>${a.width}M</td>
-            <td>${rate}</td>
-            <td style="color:${_wifiSignalColor(a.signal)}">${a.signal}<span style="display:inline-block;height:6px;width:${bar}px;background:${_wifiSignalColor(a.signal)};border-radius:2px;margin-left:5px"></span>${_wifiSparkline(a.rssi_history)}</td>
-            <td>${a.snr == null ? '—' : a.snr}</td>
+            <td style="color:${_WIFI_BAND_COLOR[a.band]}">${escapeHtml(String(a.band ?? ''))}</td>
+            <td>${escapeHtml(String(a.channel ?? ''))}${a.dfs ? ' <span style="color:#a78bfa" title="DFS/radar">◆</span>' : ''}</td>
+            <td>${escapeHtml(String(a.width ?? ''))}M</td>
+            <td>${escapeHtml(rate)}</td>
+            <td style="color:${_wifiSignalColor(a.signal)}">${escapeHtml(String(a.signal ?? ''))}<span style="display:inline-block;height:6px;width:${bar}px;background:${_wifiSignalColor(a.signal)};border-radius:2px;margin-left:5px"></span>${_wifiSparkline(a.rssi_history)}</td>
+            <td>${a.snr == null ? '—' : escapeHtml(String(a.snr))}</td>
             <td style="color:${a.security === 'Open' ? '#f87171' : '#cbd5e1'}">${_esc(a.security)}${_wifiSecBadges(a)}</td>
             <td>${a.channel_util == null ? '—' : a.channel_util + '%'}</td>
             <td>${a.stations == null ? '—' : a.stations}</td>
@@ -3878,18 +3911,18 @@ function _wifiFsRenderSide() {
         const i = _wifiState.bt.interference || {};
         html += `<div class="wifi-fs-card"><h4>📶 Bluetooth / BLE (${_wifiState.bt.device_count || devs.length})</h4>
             <div style="font-size:11px;color:#64748b;margin-bottom:5px">hopping pressure ${i.hopping_pressure == null ? '—' : i.hopping_pressure + '%'}</div>
-            ${devs.map(v => `<div class="wifi-fs-devrow ${_wifiState.btSelected === v.mac ? 'sel' : ''}" onclick="wifiBtSelect('${v.mac}')">
+            ${devs.map(v => `<div class="wifi-fs-devrow ${_wifiState.btSelected === v.mac ? 'sel' : ''}" onclick="wifiBtSelect('${escapeOnclickArg(v.mac)}')">
                 <span>${_esc(v.name || v.vendor || v.mac)}</span>
-                <span style="color:${_wifiSignalColor(v.rssi)}">${v.rssi == null ? '—' : v.rssi}</span></div>`).join('')
+                <span style="color:${_wifiSignalColor(v.rssi)}">${v.rssi == null ? '—' : escapeHtml(String(v.rssi))}</span></div>`).join('')
                 || '<div class="wifi-fs-empty">No devices heard.</div>'}</div>`;
     }
     if (_wifiState.zbOn && _wifiState.zb) {
         const devs = (_wifiState.zb.devices || []).slice(0, 40);
         html += `<div class="wifi-fs-card"><h4>🐝 Zigbee / 802.15.4 (${_wifiState.zb.device_count || devs.length})</h4>
             ${devs.map(v => { const id = v.addr || v.short_addr;
-                return `<div class="wifi-fs-devrow ${_wifiState.zbSelected === id ? 'sel' : ''}" onclick="wifiZbSelect('${id}')">
-                    <span>${_esc(v.vendor || id)} <span style="color:#64748b">ch${v.channel}</span></span>
-                    <span style="color:${_wifiSignalColor(v.rssi)}">${v.rssi == null ? '—' : v.rssi}</span></div>`; }).join('')
+                return `<div class="wifi-fs-devrow ${_wifiState.zbSelected === id ? 'sel' : ''}" onclick="wifiZbSelect('${escapeOnclickArg(id)}')">
+                    <span>${_esc(v.vendor || id)} <span style="color:#64748b">ch${escapeHtml(String(v.channel ?? ''))}</span></span>
+                    <span style="color:${_wifiSignalColor(v.rssi)}">${v.rssi == null ? '—' : escapeHtml(String(v.rssi))}</span></div>`; }).join('')
                 || '<div class="wifi-fs-empty">No devices heard.</div>'}</div>`;
     }
     if (_wifiState.bleOn && _wifiState.ble) {
@@ -3940,9 +3973,9 @@ function _wifiApDetailHtml(a) {
         </div>
         ${_wifiSparkline(a.rssi_history, 330, 40) || '<div style="font-size:11px;color:#475569;margin-top:4px">RSSI history builds up over repeat scans.</div>'}
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
-            <button class="wifi-hm-btn" onclick="wifiFsCopy('${a.bssid}')">⧉ Copy BSSID</button>
-            <button class="wifi-hm-btn" onclick="wifiFsSurveyAp('${a.bssid}')" title="Make this the target of the coverage heatmap">🗺 Survey this AP</button>
-            <button class="wifi-hm-btn" onclick="wifiFsFilterSsid('${encodeURIComponent(a.ssid || '')}')" title="Filter the list to this SSID">⌕ Same SSID</button>
+            <button class="wifi-hm-btn" onclick="wifiFsCopy('${escapeOnclickArg(a.bssid)}')">⧉ Copy BSSID</button>
+            <button class="wifi-hm-btn" onclick="wifiFsSurveyAp('${escapeOnclickArg(a.bssid)}')" title="Make this the target of the coverage heatmap">🗺 Survey this AP</button>
+            <button class="wifi-hm-btn" onclick="wifiFsFilterSsid('${encodeURIComponent(a.ssid || '').replace(/'/g, '%27')}')" title="Filter the list to this SSID">⌕ Same SSID</button>
             <button class="wifi-hm-btn" onclick="wifiFsClearSelection()">✕ Clear</button>
         </div>
     </div>
@@ -4952,7 +4985,7 @@ function wifiHeatmapPopulateAps() {
     const cur = sel.value;
     const aps = (_wifiState.data && _wifiState.data.aps) || [];
     sel.innerHTML = aps.length ? aps.map(a =>
-        `<option value="${a.bssid}">${(a.ssid || 'hidden')} · ${a.band}GHz ch${a.channel} · ${a.signal}dBm</option>`).join('')
+        `<option value="${escapeHtml(a.bssid || '')}">${escapeHtml(a.ssid || 'hidden')} · ${escapeHtml(String(a.band ?? ''))}GHz ch${escapeHtml(String(a.channel ?? ''))} · ${escapeHtml(String(a.signal ?? ''))}dBm</option>`).join('')
         : '<option value="">No APs — scan first</option>';
     if (cur && aps.some(a => a.bssid === cur)) sel.value = cur;
     else if (_wifiHm.data && _wifiHm.data.target_bssid) sel.value = _wifiHm.data.target_bssid;
@@ -5767,14 +5800,14 @@ function wifidefRenderAirtime(d) {
         }
         // Cipher suffix on the security cell (TKIP is the throughput-relevant one).
         const cipher = a.group_cipher && a.group_cipher !== 'CCMP-128'
-            ? ` <span class="text-[10px] ${a.group_cipher === 'TKIP' ? 'text-rose-400' : 'text-gray-500'}">${a.group_cipher}</span>` : '';
+            ? ` <span class="text-[10px] ${a.group_cipher === 'TKIP' ? 'text-rose-400' : 'text-gray-500'}">${escapeHtml(a.group_cipher)}</span>` : '';
         const htMix = a.ht_protection === 3
             ? ' <span class="text-[9px] px-1 rounded bg-fuchsia-600/20 text-fuchsia-300 border border-fuchsia-700/50" title="HT Protection = Non-HT Mixed: a pre-11n station is associated">MIXED</span>' : '';
-        return `<tr class="border-b border-slate-800/50 cursor-pointer hover:bg-slate-800/40" title="Open in Signal Intelligence" onclick="wifiPivotFromDefense('${a.bssid}','${encodeURIComponent(a.ssid || '').replace(/'/g, '%27')}', false)">
+        return `<tr class="border-b border-slate-800/50 cursor-pointer hover:bg-slate-800/40" title="Open in Signal Intelligence" onclick="wifiPivotFromDefense('${escapeOnclickArg(a.bssid)}','${encodeURIComponent(a.ssid || '').replace(/'/g, '%27')}', false)">
             <td class="py-1 pr-2" data-label="SSID">${a.ssid ? _esc(a.ssid) : '<span class="text-gray-600">—</span>'}${a.erp_protection ? ' <span class="text-[9px] px-1 rounded bg-fuchsia-600/20 text-fuchsia-300 border border-fuchsia-700/50" title="ERP protection ON — a legacy 802.11b client is taxing this BSS">ERP</span>' : ''}${wpsBadge}</td>
-            <td class="py-1 pr-2 font-mono text-[11px]" data-label="BSSID">${a.bssid}</td>
-            <td class="py-1 pr-2 text-xs ${secCol}" data-label="Security">${a.security || '—'}${cipher}</td>
-            <td class="py-1 pr-2 text-xs ${phyCol}" data-label="PHY">${a.ap_phy || '—'}${htMix}</td>
+            <td class="py-1 pr-2 font-mono text-[11px]" data-label="BSSID">${escapeHtml(a.bssid || '')}</td>
+            <td class="py-1 pr-2 text-xs ${secCol}" data-label="Security">${escapeHtml(a.security || '—')}${cipher}</td>
+            <td class="py-1 pr-2 text-xs ${phyCol}" data-label="PHY">${escapeHtml(a.ap_phy || '—')}${htMix}</td>
             <td class="py-1 pr-2" data-label="Frames">${a.frames} <span class="text-gray-600 text-[10px]">(${a.data_frames} data)</span></td>
             <td class="py-1 pr-2 ${retryCol}" data-label="Retry %">${a.retry_pct}%</td>
             <td class="py-1 pr-2 ${airCol}" data-label="Airtime %">${a.airtime_pct}%</td>
@@ -5902,7 +5935,7 @@ function wifidefRenderIsolation(d) {
     const bss = d.bss || [];
     if (!bss.length) {
         tb.innerHTML = '<tr><td colspan="7" class="py-4 text-center text-gray-500">No data frames captured — wrong channel, or the air is idle.</td></tr>';
-    } else tb.innerHTML = bss.map(b => `<tr class="border-b border-slate-800/50 cursor-pointer hover:bg-slate-800/40" title="Open in Signal Intelligence" onclick="wifiPivotFromDefense('${b.bssid}','${encodeURIComponent(b.ssid || '').replace(/'/g, '%27')}', false)">
+    } else tb.innerHTML = bss.map(b => `<tr class="border-b border-slate-800/50 cursor-pointer hover:bg-slate-800/40" title="Open in Signal Intelligence" onclick="wifiPivotFromDefense('${escapeOnclickArg(b.bssid)}','${encodeURIComponent(b.ssid || '').replace(/'/g, '%27')}', false)">
             <td class="py-1 pr-2">${b.ssid ? _esc(b.ssid) : '<span class="text-gray-600">—</span>'}</td>
             <td class="py-1 pr-2 font-mono text-[11px]">${b.bssid}</td>
             <td class="py-1 pr-2">${b.clients}</td>
@@ -5924,8 +5957,8 @@ function wifidefRenderIsolation(d) {
 function _wifidefMacLink(mac, ssid) {
     if (!mac) return '';
     const s = encodeURIComponent(ssid || '').replace(/'/g, '%27');
-    return `<a href="javascript:void(0)" onclick="event.stopPropagation();wifiPivotFromDefense('${mac}','${s}', true)"`
-        + ` class="underline decoration-dotted hover:text-white" title="Open in Signal Intelligence">${mac}</a>`;
+    return `<a href="javascript:void(0)" onclick="event.stopPropagation();wifiPivotFromDefense('${escapeOnclickArg(mac)}','${s}', true)"`
+        + ` class="underline decoration-dotted hover:text-white" title="Open in Signal Intelligence">${escapeHtml(mac)}</a>`;
 }
 
 function wifidefRender() {
@@ -6033,12 +6066,12 @@ function wifidefRender() {
     const body = document.getElementById('wifidef-ap-tbody');
     const trusted = null;
     if (!d.aps || !d.aps.length) body.innerHTML = '<tr><td colspan="5" class="py-4 text-center text-gray-500">No beacons captured (wrong channel? try “hop”).</td></tr>';
-    else body.innerHTML = d.aps.map(a => `<tr class="border-b border-slate-800/50 cursor-pointer hover:bg-slate-800/40" title="Open in Signal Intelligence" onclick="wifiPivotFromDefense('${a.bssid}','${encodeURIComponent(a.ssid || '').replace(/'/g, '%27')}', false)">
+    else body.innerHTML = d.aps.map(a => `<tr class="border-b border-slate-800/50 cursor-pointer hover:bg-slate-800/40" title="Open in Signal Intelligence" onclick="wifiPivotFromDefense('${escapeOnclickArg(a.bssid)}','${encodeURIComponent(a.ssid || '').replace(/'/g, '%27')}', false)">
         <td class="py-1 pr-2">${a.ssid ? _esc(a.ssid) : '<span class=\'text-gray-500 italic\'>hidden</span>'}</td>
-        <td class="py-1 pr-2 font-mono text-[11px]">${a.bssid}</td>
-        <td class="py-1 pr-2">${a.channel == null ? '—' : a.channel}</td>
-        <td class="py-1 pr-2">${a.rssi == null ? '—' : a.rssi + ' dBm'}</td>
-        <td class="py-1 pr-2">${a.beacons}</td></tr>`).join('');
+        <td class="py-1 pr-2 font-mono text-[11px]">${escapeHtml(a.bssid || '')}</td>
+        <td class="py-1 pr-2">${a.channel == null ? '—' : escapeHtml(String(a.channel))}</td>
+        <td class="py-1 pr-2">${a.rssi == null ? '—' : escapeHtml(String(a.rssi)) + ' dBm'}</td>
+        <td class="py-1 pr-2">${escapeHtml(String(a.beacons ?? ''))}</td></tr>`).join('');
 }
 
 // ESP32 attack-tool correlation, folded inline into the WIDS scan: the fused
@@ -10351,7 +10384,7 @@ async function runOspfWatch() {
         (d.advisories || []).forEach(a => {
             const sev = a.severity === 'high' ? 'text-red-300 border-red-800 bg-red-950/40' : 'text-amber-300 border-amber-800 bg-amber-950/30';
             const refs = (a.refs || []).map(r => r.startsWith('http')
-                ? `<a href="${escapeHtml(r)}" target="_blank" rel="noopener" class="underline text-cyan-400">OSV</a>`
+                ? `<a href="${safeUrl(r)}" target="_blank" rel="noopener" class="underline text-cyan-400">OSV</a>`
                 : `<span class="font-mono">${escapeHtml(r)}</span>`).join(', ');
             html += `<div class="mt-2 px-3 py-2 rounded border text-xs ${sev}"><strong>${escapeHtml(a.title)}</strong><br>${escapeHtml(a.detail)}${refs ? '<br><span class="text-gray-400">Refs:</span> ' + refs : ''}</div>`;
         });
@@ -13544,7 +13577,7 @@ async function runBgpWatch() {
         (d.advisories || []).forEach(a => {
             const sev = a.severity === 'high' ? 'text-red-300 border-red-800 bg-red-950/40' : 'text-amber-300 border-amber-800 bg-amber-950/30';
             const refs = (a.refs || []).map(r => r.startsWith('http')
-                ? `<a href="${escapeHtml(r)}" target="_blank" rel="noopener" class="underline text-cyan-400">OSV</a>`
+                ? `<a href="${safeUrl(r)}" target="_blank" rel="noopener" class="underline text-cyan-400">OSV</a>`
                 : `<span class="font-mono">${escapeHtml(r)}</span>`).join(', ');
             html += `<div class="mt-2 px-3 py-2 rounded border text-xs ${sev}"><strong>${escapeHtml(a.title)}</strong><br>${escapeHtml(a.detail)}${refs ? '<br><span class="text-gray-400">Refs:</span> ' + refs : ''}</div>`;
         });
@@ -15333,47 +15366,47 @@ function displayStableNetworkTable(data) {
         // Format MAC address
         let macDisplay = host.mac === 'Unknown' ?
             '<span class="text-gray-500">Unknown</span>' :
-            `<span class="font-mono text-xs">${host.mac}</span>`;
+            `<span class="font-mono text-xs">${escapeHtml(host.mac)}</span>`;
 
         // Format ports
         let portsDisplay = host.ports === 'Unknown' || host.ports === 'Scanning...' ?
             '<span class="text-gray-500">Unknown</span>' :
-            `<span class="text-xs">${host.ports}</span>`;
+            `<span class="text-xs">${escapeHtml(String(host.ports))}</span>`;
 
         // Format vulnerabilities
         let vulnDisplay = host.vulnerabilities === '0' ?
             '<span class="text-gray-500">None</span>' :
-            `<span class="text-orange-400">${host.vulnerabilities}</span>`;
+            `<span class="text-orange-400">${escapeHtml(String(host.vulnerabilities))}</span>`;
 
         // Format last scan
         let lastScanDisplay = host.last_scan === 'Never' || host.last_scan === 'Unknown' ?
             '<span class="text-gray-500">Never</span>' :
-            `<span class="text-xs">${formatTimeAgo(host.last_scan)}</span>`;
+            `<span class="text-xs">${escapeHtml(String(formatTimeAgo(host.last_scan)))}</span>`;
 
         row.innerHTML = `
-            <td class="py-3 px-4" data-host-status="${host.status}">${statusIcon}</td>
-            <td class="py-3 px-4 font-mono text-sm">${host.ip}</td>
-            <td class="py-3 px-4">${host.hostname === 'Unknown' ? '<span class="text-gray-500">Unknown</span>' : host.hostname}</td>
+            <td class="py-3 px-4" data-host-status="${escapeHtml(host.status || '')}">${statusIcon}</td>
+            <td class="py-3 px-4 font-mono text-sm">${escapeHtml(host.ip || '')}</td>
+            <td class="py-3 px-4">${host.hostname === 'Unknown' ? '<span class="text-gray-500">Unknown</span>' : escapeHtml(host.hostname || '')}</td>
             <td class="py-3 px-4">${macDisplay}</td>
             <td class="py-3 px-4">${portsDisplay}</td>
             <td class="py-3 px-4">${vulnDisplay}</td>
             <td class="py-3 px-4">${lastScanDisplay}</td>
             <td class="py-3 px-4">
                 <div class="flex items-center gap-2">
-                    <button onclick="triggerDeepScan('${host.ip}', { mode: 'full' })"
-                            id="deep-scan-btn-${host.ip.replace(/\./g, '-')}"
+                    <button onclick="triggerDeepScan('${escapeOnclickArg(host.ip)}', { mode: 'full' })"
+                            id="deep-scan-btn-${escapeHtml(String(host.ip).replace(/\./g, '-'))}"
                             data-scan-status="idle"
                             class="deep-scan-button bg-purple-600 hover:bg-purple-700 text-white text-xs px-3 py-1 rounded transition-all duration-300"
-                            title="Scan all 65535 ports with TCP connect (-sT). IP: ${host.ip}">
+                            title="Scan all 65535 ports with TCP connect (-sT). IP: ${escapeHtml(host.ip || '')}">
                         Deep Scan
                     </button>
                     ${ignored
-                        ? `<button onclick="toggleIgnoreHost('${host.ip}', '${host.mac}', false)"
+                        ? `<button onclick="toggleIgnoreHost('${escapeOnclickArg(host.ip)}', '${escapeOnclickArg(host.mac)}', false)"
                                 class="bg-slate-600 hover:bg-slate-700 text-white text-xs px-3 py-1 rounded transition-all duration-300"
                                 title="Remove this host from the scan ignore list">
                             Unignore
                         </button>`
-                        : `<button onclick="toggleIgnoreHost('${host.ip}', '${host.mac}', true)"
+                        : `<button onclick="toggleIgnoreHost('${escapeOnclickArg(host.ip)}', '${escapeOnclickArg(host.mac)}', true)"
                                 class="bg-amber-700 hover:bg-amber-800 text-white text-xs px-3 py-1 rounded transition-all duration-300"
                                 title="Skip this host in future scans and automated actions">
                             Ignore
@@ -16424,9 +16457,9 @@ function updateNetworkTableWithScanData(data) {
             '<span class="flex items-center"><div class="w-2 h-2 bg-red-500 rounded-full mr-2"></div>Offline</span>';
 
         // Format MAC address with vendor info
-        let macDisplay = host.mac || 'Unknown';
+        let macDisplay = escapeHtml(host.mac || 'Unknown');
         if (host.vendor) {
-            macDisplay += `<br><span class="text-xs text-gray-400">${host.vendor}</span>`;
+            macDisplay += `<br><span class="text-xs text-gray-400">${escapeHtml(host.vendor)}</span>`;
         }
 
         // Get source indicator
@@ -16438,8 +16471,8 @@ function updateNetworkTableWithScanData(data) {
 
         row.innerHTML = `
             <td class="py-3 px-4">${statusIcon}</td>
-            <td class="py-3 px-4 font-mono text-sm">${host.ip}</td>
-            <td class="py-3 px-4">${host.hostname || 'Unknown'}</td>
+            <td class="py-3 px-4 font-mono text-sm">${escapeHtml(host.ip || '')}</td>
+            <td class="py-3 px-4">${escapeHtml(host.hostname || 'Unknown')}</td>
             <td class="py-3 px-4 font-mono text-xs">${macDisplay}</td>
             <td class="py-3 px-4">
                 <span class="text-xs px-2 py-1 bg-gray-600 rounded">Scanning...</span>
@@ -16451,7 +16484,7 @@ function updateNetworkTableWithScanData(data) {
             <td class="py-3 px-4">
                 <div class="flex space-x-2">
                     ${sourceIcon}
-                    <button onclick="scanSingleHostEnhanced('${host.ip}')"
+                    <button onclick="scanSingleHostEnhanced('${escapeOnclickArg(host.ip)}')"
                             class="text-xs px-2 py-1 bg-Ragnar-600 hover:bg-Ragnar-700 rounded transition-colors">
                         Scan
                     </button>
@@ -17063,7 +17096,7 @@ function renderHostRow(normalized) {
 
     return `
         <td class="py-3 px-4" data-label="Status">
-            <span class="px-2 py-1 rounded text-xs ${normalized.statusClass} flex items-center">
+            <span class="px-2 py-1 rounded text-xs ${escapeHtml(normalized.statusClass || '')} flex items-center">
                 ${statusDot}${escapeHtml(normalized.statusText)}
             </span>
             ${threatBadge}
@@ -17075,14 +17108,14 @@ function renderHostRow(normalized) {
         <td class="py-3 px-4 text-sm" data-label="Vulnerabilities">${formatVulnerabilityCell(normalized)}</td>
         <td class="py-3 px-4 text-sm" data-label="Last Scan">${formatLastScanCell(normalized.lastScan)}</td>
         <td class="py-3 px-4" data-label="Actions">
-                <button onclick="triggerDeepScan('${normalized.ip}', { mode: 'full' })"
-                    id="deep-scan-btn-${normalized.ip.replace(/\./g, '-')}"
+                <button onclick="triggerDeepScan('${escapeOnclickArg(normalized.ip)}', { mode: 'full' })"
+                    id="deep-scan-btn-${escapeHtml(String(normalized.ip).replace(/\./g, '-'))}"
                     data-scan-status="idle"
                     class="deep-scan-button bg-purple-600 hover:bg-purple-700 text-white text-xs px-3 py-1 rounded transition-all duration-300"
-                    title="Scan all 65535 ports with TCP connect (-sT). IP: ${normalized.ip}">
+                    title="Scan all 65535 ports with TCP connect (-sT). IP: ${escapeHtml(normalized.ip || '')}">
                 Deep Scan
             </button>
-            <button onclick="openHostPanel('${normalized.ip}')" class="bg-slate-600 hover:bg-slate-500 text-white text-xs px-3 py-1 rounded transition-colors ml-1" title="View host details">
+            <button onclick="openHostPanel('${escapeOnclickArg(normalized.ip)}')" class="bg-slate-600 hover:bg-slate-500 text-white text-xs px-3 py-1 rounded transition-colors ml-1" title="View host details">
                 Details
             </button>
         </td>
@@ -17167,7 +17200,7 @@ function renderHostPanel(data) {
         credsEl.innerHTML = data.credentials.map(c => `
             <div class="flex items-center justify-between bg-slate-800 rounded-lg px-3 py-2">
                 <div class="flex items-center gap-2">
-                    <span class="px-1.5 py-0.5 rounded text-xs font-semibold uppercase ${svcColors[c.service] || 'bg-slate-700 text-gray-300'}">${c.service}</span>
+                    <span class="px-1.5 py-0.5 rounded text-xs font-semibold uppercase ${svcColors[c.service] || 'bg-slate-700 text-gray-300'}">${escapeHtml(c.service || '')}</span>
                     <span class="font-mono text-sm">${escapeHtml(c.username || '—')}</span>
                     <span class="text-gray-500">:</span>
                     <span class="font-mono text-sm text-green-300">${escapeHtml(c.password || '—')}</span>
@@ -17727,7 +17760,7 @@ function renderIntelCves(cves, idxKey) {
                             <div class="flex flex-wrap gap-2 pt-1">
                                 <a href="${nvd}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-cyan-300">NVD</a>
                                 <a href="${mitre}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-cyan-300">MITRE</a>
-                                ${cve.url ? `<a href="${escapeHtml(cve.url)}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-cyan-300">Source</a>` : ''}
+                                ${cve.url ? `<a href="${safeUrl(cve.url)}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-cyan-300">Source</a>` : ''}
                             </div>
                         </div>
                     </details>
@@ -17914,7 +17947,7 @@ function displayVulnerabilityIntel(scans) {
             <div class="bg-slate-800 bg-opacity-50 rounded-lg border border-slate-700 overflow-hidden">
                 <div class="px-4 py-3 bg-slate-900 bg-opacity-50 flex items-center justify-between gap-4">
                     <button type="button" class="flex items-center space-x-3 text-left min-w-0 flex-1 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                        aria-expanded="false" aria-controls="vuln-host-${safeId}" onclick="toggleVulnHost('${scan.ip}')">
+                        aria-expanded="false" aria-controls="vuln-host-${safeId}" onclick="toggleVulnHost('${escapeOnclickArg(scan.ip)}')">
                         <svg class="w-5 h-5 text-cyan-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
                         </svg>
@@ -17928,13 +17961,13 @@ function displayVulnerabilityIntel(scans) {
                     </button>
                     <div class="flex items-center gap-3 flex-wrap justify-end">
                         ${scan.download_url ? `
-                            <a href="${scan.download_url}" target="_blank" rel="noopener noreferrer"
+                            <a href="${safeUrl(scan.download_url)}" target="_blank" rel="noopener noreferrer"
                                class="text-xs px-3 py-1 rounded-full bg-Ragnar-600 hover:bg-Ragnar-700 text-white font-semibold transition">
                                 ${scan.scan_type === 'lynis' ? 'Download full report' : 'View full report'}
                             </a>
                         ` : ''}
                         ${(scan.log_url && scan.log_url !== scan.download_url) ? `
-                            <a href="${scan.log_url}" target="_blank" rel="noopener noreferrer"
+                            <a href="${safeUrl(scan.log_url)}" target="_blank" rel="noopener noreferrer"
                                class="text-xs px-3 py-1 rounded-full bg-slate-900/60 text-slate-200 border border-slate-500/40 hover:bg-slate-800/80 transition">
                                 View audit log
                             </a>
@@ -18059,9 +18092,8 @@ async function clearVulnerabilityIntel() {
 // ============================================================================
 
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (!text) return '';
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 async function loadConfigData() {
@@ -30158,9 +30190,8 @@ function clearConsole() {
 }
 
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (!text) return '';
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // ============================================================================
@@ -30318,7 +30349,7 @@ function displayCredentialsTable(data) {
         if (creds && creds.length > 0) {
             html += `
                 <div class="bg-gray-800 rounded-lg p-4">
-                    <h3 class="text-lg font-semibold text-Ragnar-400 mb-3">${service.toUpperCase()} (${creds.length})</h3>
+                    <h3 class="text-lg font-semibold text-Ragnar-400 mb-3">${escapeHtml(service.toUpperCase())} (${creds.length})</h3>
                     <div class="overflow-x-auto">
                         <table class="min-w-full divide-y divide-gray-700">
                             <thead>
@@ -30334,9 +30365,9 @@ function displayCredentialsTable(data) {
             creds.forEach(cred => {
                 html += `
                     <tr class="hover:bg-gray-700 transition-colors">
-                        <td class="px-4 py-2 text-sm text-white">${cred.ip || 'N/A'}</td>
-                        <td class="px-4 py-2 text-sm text-green-400 font-mono">${cred.username || 'N/A'}</td>
-                        <td class="px-4 py-2 text-sm text-yellow-400 font-mono">${cred.password || 'N/A'}</td>
+                        <td class="px-4 py-2 text-sm text-white">${escapeHtml(cred.ip || 'N/A')}</td>
+                        <td class="px-4 py-2 text-sm text-green-400 font-mono">${escapeHtml(cred.username || 'N/A')}</td>
+                        <td class="px-4 py-2 text-sm text-yellow-400 font-mono">${escapeHtml(cred.password || 'N/A')}</td>
                     </tr>
                 `;
             });
@@ -30383,7 +30414,7 @@ function displayLootTable(data) {
         const timestamp = escapeHtml(item.timestamp || 'Unknown');
         const encodedPath = item.path ? encodeURIComponent(item.path) : '';
         const buttonClasses = `bg-gray-800 rounded-lg p-4 text-left hover:bg-gray-700 transition-colors w-full ${encodedPath ? '' : 'opacity-60 cursor-not-allowed'}`;
-        const clickAttr = encodedPath ? `onclick="openLootFile('${encodedPath}')"` : 'disabled aria-disabled="true"';
+        const clickAttr = encodedPath ? `onclick="openLootFile('${escapeOnclickArg(encodedPath)}')"` : 'disabled aria-disabled="true"';
         const actionHint = encodedPath ? '<p class="text-xs text-Ragnar-400 mt-3">Open in Files →</p>' : '';
 
         return `
@@ -32286,7 +32317,7 @@ function closeFilePreview() {
 // image (or the ⛶ button) to open it in the dedicated full-screen viewer.
 function renderPreviewImage(content, src, name) {
     content.innerHTML = `<div class="relative flex items-center justify-center h-full p-4">
-        <img src="${src}" alt="${escapeHtml(name)}" title="Click to view full screen"
+        <img src="${escapeHtml(src)}" alt="${escapeHtml(name)}" title="Click to view full screen"
             onclick="openImageFullscreen(this.src, this.alt)"
             class="max-w-full max-h-full object-contain rounded cursor-zoom-in">
         <button onclick="openImageFullscreen(this.previousElementSibling.src, this.previousElementSibling.alt)"
@@ -32303,7 +32334,7 @@ function renderPreviewImage(content, src, name) {
 // endpoint with inline disposition — the browser's built-in PDF viewer handles
 // paging/zoom. A data: URI would be blocked by the CSP, hence the URL form.
 function renderPreviewPdf(content, url, name) {
-    content.innerHTML = `<iframe src="${url}" title="${escapeHtml(name)}"
+    content.innerHTML = `<iframe src="${escapeHtml(url)}" title="${escapeHtml(name)}"
         class="w-full rounded bg-white" style="height:78vh;border:0"></iframe>`;
 }
 
@@ -32316,7 +32347,7 @@ function renderPreviewVideo(content, url, name, mime, filePath) {
     content.innerHTML = `<div class="flex items-center justify-center h-full p-2">
         <video id="preview-video-el" controls playsinline preload="metadata"
             class="max-w-full rounded bg-black" style="max-height:78vh">
-            <source src="${url}" type="${escapeAttr(mime || '')}">
+            <source src="${escapeHtml(url)}" type="${escapeAttr(mime || '')}">
             Your browser can't play this video.
         </video>
     </div>`;
@@ -34326,7 +34357,7 @@ function _renderCameraPhotos(photos) {
     grid.innerHTML = photos.map(p => {
         const url = '/api/camera/photo/' + encodeURIComponent(p.name);
         return `<div class="cam-photo"><a href="${url}" target="_blank" rel="noopener"><img loading="lazy" src="${url}" alt="${_czEsc(p.name)}"></a>` +
-            `<button title="Delete" aria-label="Delete photo" onclick="deleteCameraPhoto('${_czEsc(p.name)}')">✕</button></div>`;
+            `<button title="Delete" aria-label="Delete photo" onclick="deleteCameraPhoto('${escapeOnclickArg(p.name)}')">✕</button></div>`;
     }).join('');
 }
 
@@ -34374,7 +34405,7 @@ function _renderCameraVideos(videos, converting, recordingName) {
             (mp4 ? `<video controls playsinline preload="none" src="${url}"></video>` : '') +
             `<span class="cam-video-name">${name}${live ? '' : ' · ' + _camSize(v.size)}${state}</span>` +
             `<a class="pw-btn" href="${url}?download=1">Download</a>` +
-            `<button class="pw-btn" aria-label="Delete video" onclick="deleteCameraVideo('${name}')">Delete</button></div>`;
+            `<button class="pw-btn" aria-label="Delete video" onclick="deleteCameraVideo('${escapeOnclickArg(v.name)}')">Delete</button></div>`;
     }).join('');
 }
 
@@ -35512,8 +35543,8 @@ function ulfRenderLibrary() {
                 (p.active_steps ? ' · ' + p.active_steps + ' active' : '') + '</div>';
         }
         body += '<div class="mt-2 flex gap-2">';
-        if (p.valid !== false) body += '<button onclick="ulfUsePlaybook(\'' + _esc(p.id) + '\')" class="bg-slate-700 hover:bg-slate-600 px-2 py-1 rounded">Use</button>';
-        if (p.source === 'user') body += '<button onclick="ulfDeletePlaybook(\'' + _esc(p.id) + '\')" class="px-2 py-1 rounded" style="background:rgba(220,38,38,0.25);color:#fca5a5">Delete</button>';
+        if (p.valid !== false) body += '<button onclick="ulfUsePlaybook(\'' + escapeOnclickArg(p.id) + '\')" class="bg-slate-700 hover:bg-slate-600 px-2 py-1 rounded">Use</button>';
+        if (p.source === 'user') body += '<button onclick="ulfDeletePlaybook(\'' + escapeOnclickArg(p.id) + '\')" class="px-2 py-1 rounded" style="background:rgba(220,38,38,0.25);color:#fca5a5">Delete</button>';
         body += '</div>';
         card.innerHTML = body;
         lib.appendChild(card);
@@ -35797,7 +35828,7 @@ function ulfOpenRun(id) {
 }
 
 function _esc(s) {
-    return String(s == null ? '' : s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 function ulfLoadReport() {
@@ -36462,7 +36493,7 @@ function renderGroupedVulnRow(vuln) {
                     <div class="text-sm text-white font-mono break-all">${vulnText}</div>
                     ${note}
                 </div>
-                <button onclick="showVulnerabilityDetailsById('${distroEsc(vuln.id)}')"
+                <button onclick="showVulnerabilityDetailsById('${escapeOnclickArg(vuln.id)}')"
                         class="ml-2 text-Ragnar-400 hover:text-Ragnar-300 text-xs">
                     Details
                 </button>
@@ -36770,7 +36801,7 @@ function showVulnerabilityDetails(vuln) {
         const cves = vulnText.match(cvePattern);
 
         if (!cves || cves.length === 0) {
-            return `<div class="text-white font-mono text-sm break-all">${vulnText}</div>`;
+            return `<div class="text-white font-mono text-sm break-all">${escapeHtml(vulnText)}</div>`;
         }
 
         // Create links section
@@ -36808,7 +36839,7 @@ function showVulnerabilityDetails(vuln) {
 
         linksHtml += '</div></div>';
 
-        return `<div class="text-white font-mono text-sm break-all">${vulnText}</div>${linksHtml}`;
+        return `<div class="text-white font-mono text-sm break-all">${escapeHtml(vulnText)}</div>${linksHtml}`;
     }
 
     content.innerHTML = `
@@ -36858,7 +36889,7 @@ function showVulnerabilityDetails(vuln) {
                         .filter(row => row[1])
                         .map(row => `<div>${row[0]}: <span class="text-slate-300 font-mono">${distroEsc(row[1])}</span></div>`).join('')}
                 </div>
-                ${vuln.distro.tracker_url && /^https:\/\//.test(vuln.distro.tracker_url) ? `<a href="${distroEsc(vuln.distro.tracker_url)}" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-blue-300 text-sm underline">View on the distro tracker</a>` : ''}
+                ${vuln.distro.tracker_url && /^https:\/\//.test(vuln.distro.tracker_url) ? `<a href="${safeUrl(vuln.distro.tracker_url)}" target="_blank" rel="noopener noreferrer" class="text-blue-400 hover:text-blue-300 text-sm underline">View on the distro tracker</a>` : ''}
             </div>` : ''}
         </div>
     `;
@@ -37206,10 +37237,8 @@ function formatTimestamp(timestamp) {
 
 // HTML escape utility
 function escapeHtml(text) {
-    if (typeof text !== 'string') return text;
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    if (!text) return '';
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // Format AI text with proper line breaks and structure
@@ -43347,7 +43376,7 @@ function renderInlineScanFindings(scanId, scan) {
                     <div class="mt-3 text-xs text-gray-300">
                         <div class="text-cyan-300 font-semibold mb-1">References</div>
                         <ul class="space-y-1">
-                            ${finding.references.map(ref => `<li><a href="${escapeHtml(ref)}" target="_blank" class="text-blue-400 hover:underline break-all">${escapeHtml(ref)}</a></li>`).join('')}
+                            ${finding.references.map(ref => `<li><a href="${safeUrl(ref)}" target="_blank" class="text-blue-400 hover:underline break-all">${escapeHtml(ref)}</a></li>`).join('')}
                         </ul>
                     </div>
                 ` : ''}
@@ -45733,9 +45762,7 @@ function refreshNetworkMap() {
 // Helper function to escape HTML
 function escapeHtml(text) {
     if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 // ── Subnet Manager ──────────────────────────────────────────
@@ -46687,7 +46714,7 @@ function _meshRenderNodeDetail(id) {
     const pubBadge = serve.published
         ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-green-700/30 text-green-300 border border-green-800">Published</span>' : '';
     const extLink = (!isSelf && openUrl)
-        ? `<a href="${escapeHtml(openUrl)}" target="_blank" rel="noopener noreferrer"
+        ? `<a href="${safeUrl(openUrl)}" target="_blank" rel="noopener noreferrer"
              title="Opens this unit's own web UI in a new tab. Works only when your browser is on the tailnet."
              class="text-xs text-cyan-400 hover:text-cyan-300 underline">Open full UI ↗</a>
            <span class="text-[10px] text-gray-600">tailnet only</span>` : '';
@@ -48031,7 +48058,7 @@ function renderHttpsNote(data) {
                      'bg-amber-950/30 border-amber-800 text-amber-200';
     note.innerHTML = 'HTTPS certificates are not enabled for this tailnet, so no ' +
         'certificate can be issued for this unit. Enable them at ' +
-        `<a href="${escapeHtml(data.https_setup_url || 'https://login.tailscale.com/admin/dns')}" ` +
+        `<a href="${safeUrl(data.https_setup_url || 'https://login.tailscale.com/admin/dns')}" ` +
         'target="_blank" rel="noopener" class="underline">DNS → HTTPS Certificates</a>, ' +
         'or use <strong>Publish (HTTP)</strong> — still tailnet-only, just without TLS.';
     note.classList.remove('hidden');

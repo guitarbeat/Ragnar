@@ -160,21 +160,31 @@ class WebUtils:
 
 
     def serve_logs(self, handler):
+        # Read the tail of the log files directly. The old code spawned an
+        # orphaned `sudo tail -f data/logs/* > temp_log.txt` that never
+        # exited, grew temp_log.txt without bound, and was re-spawned
+        # whenever the file was deleted. No subprocess, no temp file.
         try:
-            log_file_path = self.shared_data.webconsolelog
-            if not os.path.exists(log_file_path):
-                subprocess.Popen(f"sudo tail -f /home/ragnar/Ragnar/data/logs/* > {log_file_path}", shell=True)
-
-            with open(log_file_path, 'r') as log_file:
-                log_lines = log_file.readlines()
-
+            import glob
+            logsdir = getattr(self.shared_data, 'logsdir', None) or os.path.dirname(
+                getattr(self.shared_data, 'webconsolelog', '') or '.')
             max_lines = 2000
-            if len(log_lines) > max_lines:
-                log_lines = log_lines[-max_lines:]
-                with open(log_file_path, 'w') as log_file:
-                    log_file.writelines(log_lines)
-
-            log_data = ''.join(log_lines)
+            per_file_bytes = 256 * 1024  # bounded read per log file
+            chunks = []
+            for path in sorted(glob.glob(os.path.join(logsdir, '*.log'))):
+                try:
+                    size = os.path.getsize(path)
+                    with open(path, 'rb') as fh:
+                        if size > per_file_bytes:
+                            fh.seek(size - per_file_bytes)
+                            fh.readline()  # drop the partial first line
+                        text = fh.read().decode('utf-8', 'replace')
+                except OSError:
+                    continue
+                if text:
+                    chunks.append(f"==> {os.path.basename(path)} <==\n{text}")
+            log_lines = ''.join(chunks).splitlines(keepends=True)
+            log_data = ''.join(log_lines[-max_lines:])
 
             handler.send_response(200)
             handler.send_header("Content-type", "text/plain")

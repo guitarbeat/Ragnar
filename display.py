@@ -184,6 +184,48 @@ class _NullEPDHelper:
         return lambda *args, **kwargs: None
 
 
+def renderer_backoff_s(consecutive_errors):
+    """Exponential renderer retry backoff: 1, 2, 4, ... capped at 30 s.
+
+    A persistent render crash must not spin the loop (the old outer
+    except logged and immediately retried, pegging a core and flooding
+    the log). Pure function so the schedule is unit-testable.
+    """
+    n = max(1, int(consecutive_errors or 1))
+    return min(30.0, float(2 ** min(n - 1, 5)))
+
+
+def make_error_image(size, message, rgb=True):
+    """Visible crash frame at ``size``; never a blank/black canvas.
+
+    RGB panels get the fb-extras error frame (same fonts/layout as the
+    stopped frame). 1-bit e-paper gets a plain bordered text frame.
+    """
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
+    msg = " ".join(str(message or "renderer error").split())[:160]
+    if rgb:
+        try:
+            import ragnar_fb_extras as fx
+            return fx.render_error_frame((w, h), message=msg)
+        except Exception:
+            pass
+    img = Image.new('RGB' if rgb else '1', (w, h), (0, 0, 0) if rgb else 255)
+    draw = ImageDraw.Draw(img)
+    ink = (255, 95, 85) if rgb else 0
+    body = (236, 236, 228) if rgb else 0
+    draw.rectangle((0, 0, w - 1, h - 1), outline=ink)
+    draw.text((6, 6), "Display error", fill=ink)
+    # Crude wrap by character count; this is a fallback path.
+    chars = max(8, w // 7)
+    y = 24
+    for i in range(0, len(msg), chars):
+        if y > h - 14:
+            break
+        draw.text((6, y), msg[i:i + chars], fill=body)
+        y += 12
+    return img
+
+
 class Display:
     def __init__(self, shared_data):
         """Initialize the display and start the main image and shared data update threads."""
@@ -5151,6 +5193,46 @@ class Display:
         epd.Clear()
         epd.sleep()
 
+    def _renderer_error_backoff(self, exc):
+        """Show a crash frame (not black) and sleep with backoff.
+
+        Consecutive errors back off 1s -> 30s cap; a quiet period over
+        120 s resets the count, so an isolated transient retries fast.
+        The error frame is committed once per distinct message, so
+        e-paper is not refreshed on every retry. Sleep is interruptible
+        by display_should_exit. Never raises.
+        """
+        try:
+            now = time.monotonic()
+            if now - getattr(self, '_render_error_at', 0) > 120:
+                self._render_error_count = 0
+                self._render_error_sig = None
+            self._render_error_at = now
+            self._render_error_count = getattr(self, '_render_error_count', 0) + 1
+            msg = f"{type(exc).__name__}: {exc}"
+            if msg != getattr(self, '_render_error_sig', None):
+                self._render_error_sig = msg
+                w = int(getattr(self, 'render_w', 0) or getattr(self.shared_data, 'width', 320) or 320)
+                h = int(getattr(self, 'render_h', 0) or getattr(self.shared_data, 'height', 480) or 480)
+                rgb = bool(self._lcd_color_panel(w, h)) if hasattr(self, '_lcd_color_panel') else False
+                # The MPI3501 fb path is RGB even where the colour gate is
+                # patched; a wide/tall canvas here is that panel.
+                rgb = rgb or (w, h) in ((480, 320), (320, 480))
+                img = make_error_image((w, h), msg, rgb=rgb)
+                # Force the fb helper past its paint-key/dedup shortcuts.
+                self.shared_data.fb_paint_unchanged = False
+                self.shared_data.fb_paint_key = None
+                self.shared_data.fb_cached_frame = None
+                epd_img = _apply_epd_rotation(img, getattr(self, 'screen_reversed', 0))
+                self.epd_helper.display_partial(epd_img)
+            delay = renderer_backoff_s(self._render_error_count)
+            end = time.monotonic() + delay
+            while time.monotonic() < end and not self.shared_data.display_should_exit:
+                time.sleep(min(0.1, max(0.0, end - time.monotonic())))
+        except Exception as backoff_exc:
+            logger.error(f"renderer error handling failed: {backoff_exc}")
+            time.sleep(1)
+
     def run(self):
         """Main loop for updating the EPD display with shared data."""
         if self.config.get("epd_type") == "gc9a01":
@@ -5384,7 +5466,10 @@ class Display:
                             draw = ImageDraw.Draw(image)
                         self._render_main_cardputer(image, draw, W, H)
                     except Exception as e:
-                        logger.debug(f"cardputer main render error: {e}")
+                        # Do not commit the blank canvas: propagate so the
+                        # outer handler shows an error frame and backs off.
+                        logger.error(f"cardputer main render error: {e}")
+                        raise
                     self._cardputer_overlays(image)
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
@@ -5405,7 +5490,10 @@ class Display:
                             draw = ImageDraw.Draw(image)
                         self._render_main_compact(image, draw, W, H)
                     except Exception as e:
-                        logger.debug(f"compact main render error: {e}")
+                        # Do not commit the blank canvas: propagate so the
+                        # outer handler shows an error frame and backs off.
+                        logger.error(f"compact main render error: {e}")
+                        raise
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
                     self.epd_helper.display_partial(epd_img)
@@ -5425,7 +5513,10 @@ class Display:
                     try:
                         self._render_main_horizontal(image, draw, W, H)
                     except Exception as e:
-                        logger.debug(f"horizontal main render error: {e}")
+                        # Do not commit the blank canvas: propagate so the
+                        # outer handler shows an error frame and backs off.
+                        logger.error(f"horizontal main render error: {e}")
+                        raise
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
                     self.epd_helper.display_partial(epd_img)
@@ -5583,6 +5674,7 @@ class Display:
                 self._sleep_interruptible(PAGE_MAIN)
             except Exception as e:
                 logger.error(f"An error occurred: {e}")
+                self._renderer_error_backoff(e)
 
 def handle_exit_display(signum, frame, display_thread, exit_process=True):
     """Handle the exit signal and close the display."""

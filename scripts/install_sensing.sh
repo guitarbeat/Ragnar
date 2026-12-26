@@ -90,8 +90,12 @@ else
         CARGO_BIN="/home/$RUN_USER/.cargo/bin/cargo"
     else
         log "Installing Rust toolchain via rustup (user: $RUN_USER)…"
+        # rustup over HTTPS (TLS 1.2+ pinned by --proto/--tlsv1.2), run as
+        # the unprivileged user. rustup rotates its installer without a
+        # stable published hash, so no pin; download-then-run so a
+        # truncated fetch cannot half-execute.
         as_user "$RUN_USER" bash -c \
-            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+            "tmp=\$(mktemp) && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o \$tmp && sh \$tmp -y --profile minimal; rc=\$?; rm -f \$tmp; exit \$rc"
         CARGO_BIN="/home/$RUN_USER/.cargo/bin/cargo"
     fi
     [ -x "$CARGO_BIN" ] || fail "cargo not available after toolchain setup"

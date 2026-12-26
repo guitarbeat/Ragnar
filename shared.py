@@ -2455,6 +2455,11 @@ class SharedData:
                     removed = self.db.cleanup_old_hosts(hours=24)
                     if removed > 0:
                         logger.info(f"🧹 Cleanup: Removed {removed} hosts not seen in 24 hours")
+                    # Bound insert-only tables (scan_history, wifi history,
+                    # terminal scan jobs/findings) + safe vacuum. Throttled
+                    # to daily inside the DB manager; first run is immediate.
+                    if hasattr(self.db, 'maybe_run_retention_cleanup'):
+                        self.db.maybe_run_retention_cleanup()
                 except Exception as e:
                     logger.error(f"Error in cleanup task: {e}")
         

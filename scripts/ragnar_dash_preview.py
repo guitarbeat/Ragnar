@@ -80,6 +80,21 @@ def render_all(out_dir, assets=None, stats=None, network=None, system=None, head
     path = os.path.join(out_dir, "9-stopped-landscape.png")
     stop.save(path)
     written.append(path)
+    # Idle/night dim preview: portrait dashboard at the default dim factor,
+    # exactly the pixel scaling Fb0EPDHelper applies on the glass.
+    W, H = fx.PORTRAIT
+    img = Image.new("RGB", (W, H), fx.COLORS["bg"])
+    fx.render_page(disp, fx.PAGE_DASHBOARD, img, ImageDraw.Draw(img), W, H,
+                   facts_cache=_Facts())
+    path = os.path.join(out_dir, "10-dashboard-portrait-dim.png")
+    fx.apply_dim(img, fx.DEFAULT_DIM_FACTOR).save(path)
+    written.append(path)
+    # Crash frame preview (renderer error, not black).
+    err = fx.render_error_frame(fx.PORTRAIT, fontdir=shared.fontdir or None,
+                                message="ValueError: preview crash frame")
+    path = os.path.join(out_dir, "11-error-portrait.png")
+    err.save(path)
+    written.append(path)
     return written
 
 

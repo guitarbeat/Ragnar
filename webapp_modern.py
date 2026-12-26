@@ -1303,6 +1303,47 @@ def _request_has_kiosk_token():
     return bool(supplied) and hmac.compare_digest(str(supplied), tok)
 
 
+def _socket_authorized():
+    """Socket.IO authorization, mirroring check_authentication (HTTP).
+
+    Fail closed, exactly like HTTP:
+      * No login configured -> loopback only (first-time setup on the
+        device itself). A remote socket gets nothing: the scoped
+        token/tag roles HTTP grants non-loopback callers (mesh peer,
+        share token, CYD) are exact-path HTTP roles and never extend
+        to Socket.IO events such as request_credentials / start_scan.
+      * Login configured -> an authenticated session, or the same
+        kiosk loopback bypass HTTP allows (loopback + kiosk_enabled +
+        the local kiosk token a tailnet visitor cannot hold).
+    Re-evaluated on connect AND on every event handler, so a socket
+    opened before login was configured (or before the kiosk was
+    disabled) does not keep its access. Any error denies.
+    """
+    try:
+        remote = request.remote_addr or ''
+        loopback = remote in ('127.0.0.1', '::1')
+        if not auth_mgr.is_configured():
+            return loopback
+        if session.get('authenticated'):
+            return True
+        return bool(loopback
+                    and shared_data.config.get('kiosk_enabled')
+                    and _request_has_kiosk_token())
+    except Exception:
+        return False
+
+
+def _require_socket_auth(event):
+    """True if this socket event may proceed; disconnects and returns
+    False otherwise. Called at the top of every Socket.IO handler."""
+    if _socket_authorized():
+        return True
+    logger.warning(f"Rejected unauthorized WebSocket event {event!r} "
+                   f"from {request.remote_addr or '?'}")
+    disconnect()
+    return False
+
+
 @app.before_request
 def check_authentication():
     """Enforce authentication on all endpoints when auth is configured."""
@@ -11837,11 +11878,305 @@ def lcd_status():
         return jsonify({"success": False, "present": False, "error": str(exc)}), 500
 
 
+# ---------------------------------------------------------------------------
+# Config secret redaction + write schema (POST /api/config, fleet import)
+# ---------------------------------------------------------------------------
+# ONE secret list, used by every path that returns config to a client:
+# GET /api/config, fleet export, and every 'config_updated' socket
+# broadcast. A secret value is replaced with CONFIG_REDACTED_VALUE
+# (empty/unset stays empty so the UI can tell "not configured").
+# The Settings form edits ntfy_token / ntfy_topic / webhook_url, so it
+# posts the placeholder back on an unrelated save; the write schema
+# below treats the placeholder for those keys as "keep the stored
+# value" instead of overwriting the secret with the placeholder.
+CONFIG_REDACTED_VALUE = '__REDACTED__'
+
+CONFIG_SECRET_KEYS = {
+    'ai_api_key', 'anthropic_api_key', 'ble_link_code', 'cyd_device_tokens',
+    'mesh_remote_shares', 'mesh_secret', 'mesh_share_tokens', 'ntfy_token',
+    'ntfy_topic', 'openai_api_token', 'pushover_api_token',
+    'pushover_app_token', 'pushover_user_key', 'siem_targets',
+    'slack_webhook_url', 'wardrift_api_key', 'wardrift_mesh_key',
+    'wardrift_session_token', 'wardrift_username', 'wdg_key',
+    'webhook_url', 'wifi_ap_password', 'wifi_known_networks',
+    'wifi_password', 'wigle_api_name', 'wigle_api_token',
+}
+
+# Defence in depth for secret-shaped keys added later. Explicitly not
+# secret: ai_max_tokens (a count), credential_* pacing, notify toggles.
+_CONFIG_NOT_SECRET_KEYS = {
+    'ai_max_tokens', 'credential_error_backoff_base',
+    'credential_error_backoff_max', 'credential_error_threshold',
+    'credential_lockout_pause', 'credential_max_attempts_per_user',
+    'credential_rate_limit', 'credential_workers',
+    'pushover_notify_new_credential', 'webhook_enabled', 'webhook_flavour',
+}
+_CONFIG_SECRET_KEY_RE = re.compile(
+    r'(^|_)(api_key|access_token|auth_token|password|passwd|private_key|'
+    r'secret|session_token|token|psk)($|_)|webhook_url$')
+
+
+def _is_secret_config_key(key):
+    return isinstance(key, str) and (
+        key in CONFIG_SECRET_KEYS
+        or (key not in _CONFIG_NOT_SECRET_KEYS
+            and bool(_CONFIG_SECRET_KEY_RE.search(key))))
+
+
+def _redacted_config(config=None):
+    """Copy of the config with every secret value redacted."""
+    source = shared_data.config if config is None else config
+    out = {}
+    for key, value in (source or {}).items():
+        if _is_secret_config_key(key) and value not in ('', None, [], {}):
+            out[key] = CONFIG_REDACTED_VALUE
+        else:
+            out[key] = value
+    return out
+
+
+def _emit_config_updated():
+    """Broadcast config to sockets -- always the redacted copy."""
+    socketio.emit('config_updated', _redacted_config())
+
+
+# Write schema for POST /api/config (and, via _apply_config_update,
+# fleet import). Allowlist only: a key is writable iff it is a known
+# config key -- in SharedData.get_default_config() or in the explicit
+# extra schema below for keys the UI posts that have no default -- with
+# a value of the matching type, and it is not denied. Everything else
+# is rejected; request keys are never setattr() onto shared_data
+# (that let a caller shadow shared_data.config / .currentdir / methods).
+#
+# Denied even though known: secret keys (each has a dedicated endpoint
+# -- AI token, mesh join, CYD tokens, wardriving credentials, Wi-Fi AP)
+# except the three the Settings form itself edits; path-valued keys
+# (wordlist selection has its own endpoint); the web bind interface;
+# and the BLE link simulator gate. terminal_enabled stays writable
+# only as an explicit bool (the Settings terminal toggle); it is
+# excluded from fleet export/import below so an imported file can
+# never switch the shell on.
+_CONFIG_ALLOWED_SECRET_KEYS = {'ntfy_token', 'ntfy_topic', 'webhook_url'}
+_CONFIG_DENIED_KEYS = {
+    'ble_link_code', 'ble_link_sim', 'cyd_device_tokens', 'cyd_serial_port',
+    'mesh_remote_shares', 'mesh_secret', 'mesh_share_only',
+    'mesh_share_tokens', 'rf_df_position', 'wardriving_auto_upload_since',
+    'web_bind_interface', 'wifi_known_networks', 'wordlist_passwords',
+    'wordlist_users',
+}
+_CONFIG_EXTRA_SCHEMA = {
+    'ble_adapter': str, 'ble_enabled': bool, 'ble_hid_enabled': bool,
+    'camera_rotation': str, 'cyd_serial_enabled': bool,
+    'display_enabled': bool, 'enable_resource_monitoring': bool,
+    'fb_layout': str, 'gateway_ip': str, 'hardware_profile': str,
+    'hardware_profile_applied': str, 'hardware_profile_name': str,
+    'lcd_backlight_on': bool, 'lcd_color': bool,
+    'max_concurrent_scans': int, 'memory_critical_threshold': int,
+    'memory_warning_threshold': int, 'mesh_file_receive': bool,
+    'mesh_share_guest_read': bool, 'mesh_share_tag': str,
+    'mesh_viking_gender': str, 'network_lost_days': int,
+    'network_offline_hours': float, 'nuclei_stage_enabled': bool,
+    'orchestrator_max_concurrent': int, 'passive_discovery_enabled': bool,
+    'pwnagotchi_installed': bool, 'pwnagotchi_last_status': str,
+    'pwnagotchi_last_switch': str, 'pwnagotchi_manual_mode': bool,
+    'pwnagotchi_mode': str, 'rusense_debounce_frames': int,
+    'rusense_node_calibration': dict,
+    'rusense_observatory_fingerprints': list,
+    'rusense_presence_floor': float, 'scanner_max_threads': int,
+    'epd_type': str, 'screen_reversed': int, 'spi_clock_mhz': float,
+    'wardrift_base_url': str, 'wardrift_mesh_enabled': bool,
+    'wardrift_public_route': bool, 'wardriving_allow_backfill': bool,
+    'wardriving_auto_upload': bool, 'wardriving_auto_upload_target': str,
+    'wardriving_band_mode': str, 'watchtower_dirs': list,
+    'web_screen_reversed': int,
+}
+_CONFIG_URL_KEYS = {'ai_base_url', 'kiosk_url', 'ntfy_server',
+                    'wardrift_base_url', 'webhook_url'}
+_CONFIG_INTERFACE_KEYS = {
+    'ble_adapter', 'ethernet_default_interface', 'net_integrity_interface',
+    'wifi_default_interface', 'wifi_external_interface_hint',
+    'wifi_multi_scan_focus_interface',
+}
+_CONFIG_MAX_STR = 4096
+_CONFIG_MAX_JSON = 262144
+
+
+def _coerce_config_value(key, value, expected):
+    """(ok, coerced) for one allowlisted key/value of the expected type."""
+    if expected is bool:
+        if isinstance(value, bool):
+            return True, value
+        if isinstance(value, int) and value in (0, 1):
+            return True, bool(value)
+        return False, None
+    if expected is int:
+        if isinstance(value, bool):
+            return False, None
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        elif isinstance(value, str) and re.fullmatch(r'-?\d+', value.strip()):
+            value = int(value.strip())
+        if not isinstance(value, int) or abs(value) > 2 ** 31:
+            return False, None
+        return True, value
+    if expected is float:
+        if isinstance(value, bool):
+            return False, None
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return False, None
+        return (math.isfinite(value), value if math.isfinite(value) else None)
+    if expected is str:
+        # The Settings form's saveConfig() Number()-converts numeric
+        # text fields, so a numeric value for a string key is the form,
+        # not an attack; store it back as text.
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = str(value)
+        if not isinstance(value, str) or len(value) > _CONFIG_MAX_STR \
+                or '\x00' in value:
+            return False, None
+        if key in _CONFIG_URL_KEYS and value:
+            if len(value) > 2048 or any(c.isspace() for c in value) \
+                    or not value.lower().startswith(('http://', 'https://')):
+                return False, None
+        elif key in _CONFIG_INTERFACE_KEYS:
+            if not re.fullmatch(r'[A-Za-z0-9._-]{0,32}', value):
+                return False, None
+        elif key == 'wardriving_gps_port':
+            if value != 'auto' and not re.fullmatch(
+                    r'/dev/[A-Za-z0-9._-]+', value):
+                return False, None
+        elif key in ('mesh_tag', 'mesh_share_tag'):
+            if value and not re.fullmatch(r'tag:[a-z0-9][a-z0-9-]*', value):
+                return False, None
+        elif key == 'epd_type':
+            if not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', value):
+                return False, None
+        elif key == 'gc9a01_mascot_color':
+            if value and not re.fullmatch(r'#[0-9A-Fa-f]{6}', value):
+                return False, None
+        elif key == 'language':
+            if value not in ('en', 'es', 'fr', 'de'):
+                return False, None
+        return True, value
+    if expected is list:
+        if not isinstance(value, list) or len(value) > 1000:
+            return False, None
+    elif expected is dict:
+        if not isinstance(value, dict) or len(value) > 1000 \
+                or not all(isinstance(k, str) for k in value):
+            return False, None
+    else:
+        return False, None
+    try:
+        if len(json.dumps(value)) > _CONFIG_MAX_JSON:
+            return False, None
+    except (TypeError, ValueError):
+        return False, None
+    return True, value
+
+
+def _validate_config_update(data):
+    """Validate a config-write payload against the allowlist schema.
+
+    Returns (clean, errors, rejected_keys). ``clean`` holds only
+    allowlisted, type-checked key/values (redacted placeholders for
+    the form-edited secrets are dropped, keeping the stored value).
+    """
+    if not isinstance(data, dict):
+        return {}, ['config must be a JSON object'], []
+    defaults = getattr(shared_data, 'default_config', None) or {}
+    clean, errors, rejected = {}, [], []
+    for key, value in data.items():
+        if not isinstance(key, str) \
+                or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*', key):
+            errors.append(f'{key!r}: invalid config key')
+            rejected.append(str(key))
+            continue
+        if key in _CONFIG_ALLOWED_SECRET_KEYS \
+                and value == CONFIG_REDACTED_VALUE:
+            continue  # form round-trip of a redacted secret: keep stored
+        if _is_secret_config_key(key) \
+                and key not in _CONFIG_ALLOWED_SECRET_KEYS:
+            errors.append(f'{key}: secret keys are not settable via '
+                          '/api/config (use their dedicated endpoint)')
+            rejected.append(key)
+            continue
+        if key in _CONFIG_DENIED_KEYS or key.startswith('_') \
+                or key.endswith(('_path', '_dir', '_directory', '_file')):
+            errors.append(f'{key}: not settable via /api/config')
+            rejected.append(key)
+            continue
+        if key in _CONFIG_EXTRA_SCHEMA:
+            expected = _CONFIG_EXTRA_SCHEMA[key]
+        elif key in defaults:
+            expected = type(defaults[key])
+        else:
+            errors.append(f'{key}: unknown config key')
+            rejected.append(key)
+            continue
+        if callable(getattr(shared_data, key, None)):
+            errors.append(f'{key}: not settable via /api/config')
+            rejected.append(key)
+            continue
+        ok, coerced = _coerce_config_value(key, value, expected)
+        if not ok:
+            errors.append(f'{key}: expected {expected.__name__}')
+            rejected.append(key)
+            continue
+        clean[key] = coerced
+    return clean, errors, rejected
+
+
+def _sync_config_attributes(data):
+    """Mirror validated config values onto the attributes other modules
+    read directly. Hardcoded names only -- never request-controlled."""
+    if 'blacklistcheck' in data:
+        shared_data.blacklistcheck = data['blacklistcheck']
+    if 'displaying_csv' in data:
+        shared_data.displaying_csv = data['displaying_csv']
+    if 'image_display_delaymax' in data:
+        shared_data.image_display_delaymax = data['image_display_delaymax']
+    if 'image_display_delaymin' in data:
+        shared_data.image_display_delaymin = data['image_display_delaymin']
+    if 'ip_scan_blacklist' in data:
+        shared_data.ip_scan_blacklist = data['ip_scan_blacklist']
+    if 'language' in data:
+        shared_data.language = data['language']
+    if 'mac_scan_blacklist' in data:
+        shared_data.mac_scan_blacklist = data['mac_scan_blacklist']
+    if 'manual_mode' in data:
+        shared_data.manual_mode = data['manual_mode']
+    if 'portend' in data:
+        shared_data.portend = data['portend']
+    if 'portlist' in data:
+        shared_data.portlist = data['portlist']
+    if 'portstart' in data:
+        shared_data.portstart = data['portstart']
+    if 'scan_intensity' in data:
+        shared_data.scan_intensity = data['scan_intensity']
+    if 'scan_subnets' in data:
+        shared_data.scan_subnets = data['scan_subnets']
+    if 'screen_delay' in data:
+        shared_data.screen_delay = data['screen_delay']
+    if 'startup_delay' in data:
+        shared_data.startup_delay = data['startup_delay']
+    if 'steal_file_extensions' in data:
+        shared_data.steal_file_extensions = data['steal_file_extensions']
+    if 'steal_file_names' in data:
+        shared_data.steal_file_names = data['steal_file_names']
+    if 'web_delay' in data:
+        shared_data.web_delay = data['web_delay']
+    if 'web_screen_reversed' in data:
+        shared_data.web_screen_reversed = data['web_screen_reversed']
+
+
 @app.route('/api/config', methods=['GET'])
 def get_config():
     """Get current configuration"""
     try:
-        cfg = dict(shared_data.config)
+        cfg = _redacted_config()
         # Reflect the ACTUAL running mode (which entrypoint the service booted)
         # so the Display selector can show "Headless" vs a driver accurately,
         # regardless of what epd_type is stored. Computed, never persisted here.
@@ -11988,6 +12323,13 @@ def _apply_config_update(data):
     (POST /api/config/import) so both paths trigger the same kiosk / AI /
     display-restart handling. Returns ``(payload_dict, status_code)``; the
     callers wrap the payload in jsonify."""
+    data, errors, _rejected = _validate_config_update(data)
+    if errors:
+        return {'success': False,
+                'error': 'Invalid config update: ' + '; '.join(errors)}, 400
+    if not data:
+        # e.g. only redacted-secret placeholders: keep stored values.
+        return {'success': True, 'message': 'Configuration unchanged'}, 200
     if True:
         ai_reload_success = None
         ai_reload_error = None
@@ -12038,13 +12380,13 @@ def _apply_config_update(data):
             if key in data and data[key] != shared_data.config.get(key):
                 restart_keys_changed.add(key)
 
-        # Update configuration (allow new keys to be added)
+        # Update configuration: allowlisted, type-checked keys only
+        # (see _validate_config_update). No setattr from the request;
+        # attribute mirrors are the hardcoded set in
+        # _sync_config_attributes.
         for key, value in data.items():
-            # Skip private/internal keys that start with __
-            if not key.startswith('__'):
-                shared_data.config[key] = value
-                # Also set as attribute on shared_data for immediate access
-                setattr(shared_data, key, value)
+            shared_data.config[key] = value
+        _sync_config_attributes(data)
 
         # Re-resolve active wordlist paths if the selection keys changed.
         if any(k in data for k in (wordlist_manager.USERS_CONFIG_KEY, wordlist_manager.PASSWORDS_CONFIG_KEY)):
@@ -12140,7 +12482,7 @@ def _apply_config_update(data):
                     ai_reload_success = True
         
         # Emit update to all connected clients
-        socketio.emit('config_updated', shared_data.config)
+        _emit_config_updated()
 
         response = {'success': True, 'message': 'Configuration updated'}
         if ai_reload_success is not None:
@@ -12202,15 +12544,16 @@ def _apply_config_update(data):
 #     wrong epd_type restarts the service and a wrong orientation blanks the
 #     panel, so they are exported under a separate group and only applied on
 #     import when the operator opts in.
+# Secret keys (CONFIG_SECRET_KEYS, above) are always excluded from
+# export and dropped on import. This set is the additional
+# per-device/identity keys that must not travel between units, plus
+# terminal_enabled / ble_link_sim: an imported file must never switch
+# on the web shell or the BLE link simulator.
 CONFIG_EXPORT_EXCLUDE = {
-    'openai_api_token',        # secret placeholder; real token lives in .env
-    'wdg_key',                 # WDGWars API key — per-operator secret, never share
-    'wigle_api_token',         # WiGLE API token — per-operator secret, never share
+    'terminal_enabled',        # web shell: direct Settings toggle only
+    'ble_link_sim',            # dev simulator gate
     'wigle_api_name',          # WiGLE API name — per-operator credential
-    'wardrift_api_key',        # Wardrift character API key — per-operator secret
-    'wardrift_session_token',  # Wardrift signed-in session — per-operator secret
     'wardrift_username',       # Wardrift account name — per-operator identity
-    'wardrift_mesh_key',       # Wardrift node API key — per-node secret
     'wardrift_mesh_port',      # per-device serial port of the Meshtastic node
     'wardrift_mesh_host',      # per-install WiFi address of the Meshtastic node
     'mac_scan_blacklist',      # per-device scan blacklist
@@ -12249,7 +12592,8 @@ def _build_config_export():
     settings = {}
     hardware = {}
     for key, value in shared_data.config.items():
-        if key.startswith('__') or key in CONFIG_EXPORT_EXCLUDE:
+        if key.startswith('__') or key in CONFIG_EXPORT_EXCLUDE \
+                or _is_secret_config_key(key):
             continue
         if key in CONFIG_HARDWARE_KEYS:
             hardware[key] = value
@@ -12328,13 +12672,21 @@ def import_config():
         # Defensive filtering — never let excluded/hardware keys slip through
         # regardless of the input shape.
         applied = {}
+        skipped_keys = []
         for key, value in incoming.items():
-            if key.startswith('__') or key in CONFIG_EXPORT_EXCLUDE:
+            if key.startswith('__') or key in CONFIG_EXPORT_EXCLUDE \
+                    or _is_secret_config_key(key):
+                skipped_keys.append(key)
                 continue
             if key in CONFIG_HARDWARE_KEYS and not include_hardware:
                 skipped_hardware.append(key)
                 continue
             applied[key] = value
+
+        # Same allowlist schema as POST /api/config: denied/unknown/
+        # mistyped keys in a hand-edited file are dropped, not applied.
+        applied, _errors, rejected = _validate_config_update(applied)
+        skipped_keys.extend(rejected)
 
         if not applied:
             return jsonify({'success': False,
@@ -12348,6 +12700,7 @@ def import_config():
         result['imported_keys'] = sorted(applied.keys())
         result['imported_count'] = len(applied)
         result['skipped_hardware'] = sorted(skipped_hardware)
+        result['skipped_keys'] = sorted(set(skipped_keys))
         result['message'] = f"Imported {len(applied)} setting(s)"
         if result.get('restart_required'):
             result['message'] += ' — restarting to apply display change'
@@ -12530,7 +12883,7 @@ def manage_scan_intensity():
         shared_data.config['scan_intensity'] = raw
         shared_data.scan_intensity = raw
         shared_data.save_config()
-        socketio.emit('config_updated', shared_data.config)
+        _emit_config_updated()
         return jsonify({'success': True, 'current': raw, 'label': SCAN_PROFILES[raw]['label']})
 
     except Exception as e:
@@ -13078,7 +13431,7 @@ def apply_hardware_profile():
         logger.info(f"Applied hardware profile: {profile['name']} ({profile_id})")
         
         # Emit update to all connected clients
-        socketio.emit('config_updated', shared_data.config)
+        _emit_config_updated()
         
         return jsonify({
             'success': True,
@@ -13174,7 +13527,7 @@ def api_wordlist_select():
         payload = wordlist_manager.select_wordlist(shared_data, data.get('role'), data.get('name'))
         shared_data.save_config()
         try:
-            socketio.emit('config_updated', shared_data.config)
+            _emit_config_updated()
         except Exception:
             pass
         payload['success'] = True
@@ -16078,7 +16431,7 @@ def _disable_netdiag_for_wardriving(reason):
     except Exception as e:
         logger.warning(f"Could not persist network_diagnostic_mode off: {e}")
     try:
-        socketio.emit('config_updated', shared_data.config)
+        _emit_config_updated()
     except Exception:
         pass
     return True
@@ -26339,9 +26692,7 @@ def _term_cleanup(sid):
 
 @socketio.on('connect', namespace='/terminal')
 def term_connect():
-    if auth_mgr.is_configured() and not session.get('authenticated'):
-        logger.warning("Rejected unauthenticated terminal connection")
-        disconnect()
+    if not _require_socket_auth('terminal connect'):
         return False
     if not _terminal_enabled():
         emit('terminal_output', {'data': '\r\n\x1b[33mWeb terminal is disabled. Enable it in Settings.\x1b[0m\r\n'})
@@ -26400,6 +26751,10 @@ def term_connect():
 
 @socketio.on('terminal_input', namespace='/terminal')
 def term_input(data):
+    if not _socket_authorized() or not _terminal_enabled():
+        _term_cleanup(request.sid)
+        disconnect()
+        return
     sess = _term_sessions.get(request.sid)
     if not sess:
         return
@@ -26412,6 +26767,10 @@ def term_input(data):
 
 @socketio.on('terminal_resize', namespace='/terminal')
 def term_resize(data):
+    if not _socket_authorized() or not _terminal_enabled():
+        _term_cleanup(request.sid)
+        disconnect()
+        return
     sess = _term_sessions.get(request.sid)
     if not sess:
         return
@@ -26434,10 +26793,8 @@ def term_disconnect():
 
 @socketio.on('connect')
 def handle_connect():
-    """Handle client connection - reject if auth is configured but not authenticated"""
-    if auth_mgr.is_configured() and not session.get('authenticated'):
-        logger.warning("Rejected unauthenticated WebSocket connection")
-        disconnect()
+    """Handle client connection - same fail-closed rule as HTTP."""
+    if not _require_socket_auth('connect'):
         return False
 
     global clients_connected
@@ -26472,6 +26829,8 @@ def handle_disconnect():
 @socketio.on('request_status')
 def handle_status_request():
     """Handle status update request"""
+    if not _require_socket_auth('request_status'):
+        return
     try:
         status_data = get_current_status()
         emit('status_update', status_data)
@@ -26482,6 +26841,8 @@ def handle_status_request():
 @socketio.on('request_logs')
 def handle_log_request():
     """Handle request for recent logs"""
+    if not _require_socket_auth('request_logs'):
+        return
     try:
         logs = get_recent_logs()
         emit('log_update', logs)
@@ -26492,6 +26853,8 @@ def handle_log_request():
 @socketio.on('request_network')
 def handle_network_request():
     """Handle request for network data"""
+    if not _require_socket_auth('request_network'):
+        return
     try:
         db = get_db(currentdir=shared_data.currentdir)
         data = db.get_all_hosts()
@@ -26504,6 +26867,8 @@ def handle_network_request():
 @socketio.on('request_credentials')
 def handle_credentials_request():
     """Handle request for credentials data"""
+    if not _require_socket_auth('request_credentials'):
+        return
     try:
         credentials = web_utils.get_all_credentials()
         emit('credentials_update', credentials)
@@ -26514,6 +26879,8 @@ def handle_credentials_request():
 @socketio.on('request_loot')
 def handle_loot_request():
     """Handle request for loot data"""
+    if not _require_socket_auth('request_loot'):
+        return
     try:
         loot = web_utils.get_loot_data()
         emit('loot_update', loot)
@@ -26524,7 +26891,10 @@ def handle_loot_request():
 @socketio.on('start_scan')
 def handle_start_scan(data):
     """Handle scan start request via WebSocket"""
+    if not _require_socket_auth('start_scan'):
+        return
     try:
+        data = data if isinstance(data, dict) else {}
         scan_type = data.get('type', 'all')
         target = data.get('target', None)
         
@@ -26571,6 +26941,8 @@ def handle_start_scan(data):
 @socketio.on('stop_scan')
 def handle_stop_scan():
     """Handle scan stop request via WebSocket"""
+    if not _require_socket_auth('stop_scan'):
+        return
     try:
         # You can implement scan stopping logic here
         emit('scan_stopped', {'status': 'success'})
@@ -26582,6 +26954,8 @@ def handle_stop_scan():
 @socketio.on('request_activity')
 def handle_activity_request():
     """Handle request for detailed activity logs"""
+    if not _require_socket_auth('request_activity'):
+        return
     try:
         # Generate activity logs directly
         activity_logs = []
@@ -29891,28 +30265,6 @@ def legacy_list_files():
     except Exception as e:
         logger.error(f"Error in legacy file listing: {e}")
         return jsonify([])
-
-@app.route('/download_file')
-def legacy_download_file():
-    """Legacy endpoint for file download"""
-    try:
-        file_path = request.args.get('path')
-        if not file_path:
-            return "File path required", 400
-            
-        # Check if file exists in data_stolen directory
-        actual_path = os.path.join(shared_data.datastolendir, file_path)
-        if os.path.isfile(actual_path):
-            return send_from_directory(
-                os.path.dirname(actual_path),
-                os.path.basename(actual_path),
-                as_attachment=True
-            )
-        else:
-            return "File not found", 404
-    except Exception as e:
-        logger.error(f"Error in legacy file download: {e}")
-        return str(e), 500
 
 # ============================================================================
 # (Image gallery endpoints removed)
@@ -34086,7 +34438,7 @@ def save_ai_token():
                 shared_data.config['ai_enabled'] = True
                 setattr(shared_data, 'ai_enabled', True)
                 shared_data.save_config()
-                socketio.emit('config_updated', shared_data.config)
+                _emit_config_updated()
                 auto_enabled = True
                 logger.info("AI Insights automatically enabled after saving API token")
             

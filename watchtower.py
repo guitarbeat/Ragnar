@@ -9,8 +9,10 @@ notification path. Watchtower is that single pane: it tails every watcher's
 JSON-lines output, normalizes the heterogeneous records into one common alert
 shape, and exposes a rolling, deduped stream for the web UI and Pushover.
 
-It is *read only* over the log files — it never captures a packet or sends one.
-The watchers stay the sensors; Watchtower is the aggregator.
+It never captures a packet or sends one. The watchers stay the sensors;
+Watchtower is the aggregator. Its one write is log hygiene: a watched
+``*.jsonl`` past the size cap is copy-truncate rotated (see
+``rotate_jsonl``) so a chatty watcher cannot fill the SD card.
 
 Design notes
 ------------
@@ -36,10 +38,53 @@ import collections
 import glob
 import json
 import os
+import shutil
 import sys
 import time
 
 MODULE = 'watchtower'
+
+# JSONL rotation cap (item: unbounded logs). Per watched file: rotate at
+# 10 MiB, keep 3 backups, so worst case per watcher is ~40 MiB on disk.
+# Override with RAGNAR_JSONL_MAX_BYTES / RAGNAR_JSONL_BACKUPS; 0 disables.
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, '') or default)
+    except ValueError:
+        return default
+
+MAX_JSONL_BYTES = _env_int('RAGNAR_JSONL_MAX_BYTES', 10 * 1024 * 1024)
+JSONL_BACKUPS = max(0, _env_int('RAGNAR_JSONL_BACKUPS', 3))
+
+
+def rotate_jsonl(path, max_bytes=MAX_JSONL_BYTES, backups=JSONL_BACKUPS):
+    """Copy-truncate rotate ``path`` if it exceeds ``max_bytes``.
+
+    Copy-truncate (not rename) preserves the inode, so writers holding the
+    file open (systemd ``StandardOutput=append:``) and writers reopening by
+    path both keep appending to the live file. Backups shift
+    ``.1`` -> ``.2`` ... and the oldest past ``backups`` is dropped.
+    Best-effort: any OSError (read-only dir, race with the writer) returns
+    False and leaves the file alone. A line appended in the copy/truncate
+    window can be lost from the live file; it survives in ``.1``.
+    Returns True when a rotation happened.
+    """
+    if not max_bytes or max_bytes <= 0:
+        return False
+    try:
+        if os.path.getsize(path) <= max_bytes:
+            return False
+        if backups > 0:
+            for i in range(backups - 1, 0, -1):
+                src = '%s.%d' % (path, i)
+                if os.path.exists(src):
+                    os.replace(src, '%s.%d' % (path, i + 1))
+            shutil.copyfile(path, path + '.1')
+        with open(path, 'r+b') as f:
+            f.truncate(0)
+        return True
+    except OSError:
+        return False
 
 # Canonical severity ladder, highest first. Everything a watcher emits is mapped
 # onto one of these; anything that maps to None is not an alert (OK/clean).
@@ -365,11 +410,14 @@ class Watchtower:
     newest-last ring of alerts. `poll()` returns only the alerts new since the
     last call, so the caller can page/persist just the delta."""
 
-    def __init__(self, sources=None, dirs=None, max_alerts=1000, tail_only=True):
+    def __init__(self, sources=None, dirs=None, max_alerts=1000, tail_only=True,
+                 max_log_bytes=None, log_backups=None):
         self.sources = sources if sources is not None else DEFAULT_SOURCES
         self.dirs = list(dirs) if dirs is not None else list(DEFAULT_DIRS)
         self.max_alerts = int(max_alerts)
         self.tail_only = bool(tail_only)
+        self.max_log_bytes = MAX_JSONL_BYTES if max_log_bytes is None else int(max_log_bytes)
+        self.log_backups = JSONL_BACKUPS if log_backups is None else int(log_backups)
         self._pos = {}        # resolved path -> {'inode', 'offset'}
         self._alerts = collections.deque(maxlen=self.max_alerts)
 
@@ -452,6 +500,13 @@ class Watchtower:
         new = []
         for path, (name, label) in self._file_map().items():
             new.extend(self._read_file(path, name, label))
+            # Cap unbounded watcher logs. Rotate only after reading, so no
+            # unread alert is truncated away; then restart this file at 0
+            # (same inode, copy-truncate).
+            if rotate_jsonl(path, self.max_log_bytes, self.log_backups):
+                pos = self._pos.get(path)
+                if pos is not None:
+                    pos['offset'] = 0
         new.sort(key=lambda a: a['ts'])
         for a in new:
             self._alerts.append(a)
@@ -646,6 +701,23 @@ def _self_test():
             f.write(json.dumps({'ts': 5, 'severity': 'high', 'codes': ['D'],
                                 'summary': 'rot'}) + '\n')
         ck('tailer handles truncation', len(wt.poll()) == 1)
+
+        # rotation cap: an oversized log is copy-truncated, backup kept,
+        # and lines appended afterwards are still tailed
+        with open(p, 'a') as f:
+            for i in range(50):
+                f.write(json.dumps({'ts': 10 + i, 'severity': 'low',
+                                    'codes': ['PAD'], 'summary': 'x' * 40}) + '\n')
+        wt3 = Watchtower(sources={}, dirs=[d], tail_only=True,
+                         max_log_bytes=1024, log_backups=2)
+        wt3.poll()
+        ck('rotation truncates oversized log', os.path.getsize(p) <= 1024)
+        ck('rotation keeps backup', os.path.exists(p + '.1'))
+        with open(p, 'a') as f:
+            f.write(json.dumps({'ts': 99, 'severity': 'high', 'codes': ['E'],
+                                'summary': 'after-rotate'}) + '\n')
+        ck('tailer reads after rotation',
+           [a['codes'] for a in wt3.poll()] == [['E']])
 
         # tail_only skips the existing backlog on first sight
         wt2 = Watchtower(sources={}, dirs=[d], tail_only=True)

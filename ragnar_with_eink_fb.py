@@ -358,12 +358,32 @@ _FACTS = fx.FactsCache(
         "header": fx.header_facts,
     }
 )
+# Idle (5 min) + night (23:00-07:00 America/Chicago) dim by pixel scaling
+# in Fb0EPDHelper._blit. GPIO22 is kernel-owned (piscreen led-gpios +
+# gpio=22=op,dl + tft-backlight-on.service) and binary, so it is never
+# toggled from here. Config: fb_dim_idle_s / fb_dim_factor / fb_night_dim.
+_DIM = fx.DimController()
 _INPUT_STOP = threading.Event()
 _GPIO_KEY = None
 _ROTATION = 0
 
 
+def _invalidate_frame() -> None:
+    """Force the next frame past paint-key and packed-frame dedup."""
+    shared_data.fb_paint_key = None
+    shared_data.fb_cached_frame = None
+    shared_data.fb_paint_unchanged = False
+    helper = getattr(shared_data, "epd_helper", None)
+    if helper is not None and hasattr(helper, "_last_packed"):
+        helper._last_packed = None
+
+
 def _next_page(source: str = "key") -> None:
+    # First tap while dimmed only wakes; it must not also change page.
+    if _DIM.note_activity():
+        _invalidate_frame()
+        logger.info(f"fb wake ({source}); page unchanged ({_PAGES.current()})")
+        return
     page = _PAGES.next()
     logger.info(f"fb page → {page} ({source})")
 
@@ -372,6 +392,11 @@ def _start_page_inputs() -> None:
     """Touch tap and/or a GPIO button advance the page."""
     global _GPIO_KEY
     cfg = getattr(shared_data, "config", None) or {}
+    global _DIM
+    _DIM = fx.DimController.from_config(cfg)
+    logger.info(
+        f"fb dim: idle {_DIM.idle_s:.0f}s factor {_DIM.factor} "
+        f"night_dim={_DIM.night_dim} (pixel scaling; GPIO22 untouched)")
     try:
         _PAGES.timeout_s = float(cfg.get(fx.CFG_PAGE_TIMEOUT, fx.DEFAULT_PAGE_TIMEOUT) or 0)
     except (TypeError, ValueError):
@@ -1024,6 +1049,7 @@ class Fb0EPDHelper:
         self.rotation = 0  # screen_reversed, applied here (upstream held at 0)
         self._last_packed = None  # bytes of last successful BGRX write
         self._pack_buf = None
+        self._last_dim_factor = 1.0
 
     def _pil_mod(self):
         if self._pil is None:
@@ -1126,6 +1152,15 @@ class Fb0EPDHelper:
 
     def _blit(self, image) -> None:
         try:
+            # Idle/night dim transition must reach the glass even when the
+            # painted frame is unchanged, so it defeats the short circuit.
+            dim_factor = _DIM.brightness_factor()
+            shared_data.fb_dim_factor = dim_factor
+            shared_data.fb_dimmed = dim_factor < 1.0
+            if dim_factor != self._last_dim_factor:
+                self._last_dim_factor = dim_factor
+                shared_data.fb_paint_unchanged = False
+                logger.info(f"fb dim factor → {dim_factor}")
             # Paint-key short circuit (set by the dashboard renderer): nothing
             # changed, so skip pack + write but heartbeat last_blit.
             if getattr(shared_data, "fb_paint_unchanged", False):
@@ -1136,6 +1171,8 @@ class Fb0EPDHelper:
             _unbind_fbcon()  # no-op after first successful unbind
             self._ensure_size()
             rgb = self._prepare_rgb(image)
+            if dim_factor < 1.0:
+                rgb = fx.apply_dim(rgb, dim_factor)
             if rgb.size != (self.width, self.height):
                 Image = self._pil_mod()
                 rgb = rgb.resize((self.width, self.height), Image.NEAREST)

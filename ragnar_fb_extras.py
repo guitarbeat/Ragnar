@@ -95,6 +95,14 @@ PP_AVATAR_COL_W = 148
 CFG_PAGE_TIMEOUT = "fb_page_timeout_s"      # seconds before Network/System return to Dashboard; 0 = stay
 CFG_PAGE_GPIO = "fb_page_key_gpio"          # BCM pin for a "next page" button to GND; -1 = off
 CFG_PAGE_TOUCH = "fb_page_touch"            # tap the touchscreen = next page
+CFG_DIM_IDLE_S = "fb_dim_idle_s"            # idle seconds before dimming; 0 = never
+CFG_DIM_FACTOR = "fb_dim_factor"            # pixel scale while dimmed (0..1)
+CFG_NIGHT_DIM = "fb_night_dim"              # dim 23:00-07:00 local even if recently used
+DEFAULT_DIM_IDLE_S = 300                    # 5 minutes
+DEFAULT_DIM_FACTOR = 0.22
+NIGHT_DIM_START_H = 23
+NIGHT_DIM_END_H = 7
+DIM_WAKE_GRACE_S = 60                       # a wake tap holds full brightness this long at night
 DEFAULT_PAGE_TIMEOUT = 120
 DEFAULT_PAGE_GPIO = 13                      # KEY3 "next page" in Ragnar's 4-key layout; 5 = swap, 6 = flip
 TRIGGER_FILE = "/tmp/ragnar-fb-next-page"   # `touch` it = next page (no hardware needed)
@@ -212,6 +220,106 @@ class PageCycler:
                 self._changed_at = self._clock()
                 self.seq += 1
             return self.pages[self._idx]
+
+
+# ---------------------------------------------------------------- dimming
+# Night/idle dim by framebuffer pixel scaling. GPIO22 is NOT toggled from
+# userspace: config.txt has dtoverlay=piscreen,drm (kernel led-gpios on
+# GPIO22, active-high) plus gpio=22=op,dl holding it low until
+# tft-backlight-on.service enables the LED. The pin is kernel-owned and
+# binary (no PWM), so driving it would fight the LED driver and the boot
+# service and could only blank, not dim. Scaling pixels dims smoothly and
+# leaves the backlight path exactly as approved.
+
+def is_night_hour(hour, start=NIGHT_DIM_START_H, end=NIGHT_DIM_END_H) -> bool:
+    """True inside the night window [start, end), wrapping midnight."""
+    hour = int(hour) % 24
+    if start == end:
+        return False
+    if start < end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+class DimController:
+    """Idle + night dim state. Thread-safe; clocks injectable for tests.
+
+    Dimmed when idle >= idle_s, or (night_dim and local hour in
+    [23, 7) and no wake grace is running). ``note_activity()`` returns
+    True when the tap was consumed to wake (caller must NOT also change
+    page); a tap while bright returns False and just resets the idle
+    timer. A wake tap grants DIM_WAKE_GRACE_S of full brightness so the
+    night window does not instantly re-dim under the user's finger.
+    """
+
+    def __init__(self, idle_s=DEFAULT_DIM_IDLE_S, factor=DEFAULT_DIM_FACTOR,
+                 night_dim=True, clock=time.monotonic, wall_clock=None):
+        self.idle_s = float(idle_s or 0)
+        self.factor = min(1.0, max(0.05, float(factor)))
+        self.night_dim = bool(night_dim)
+        self._clock = clock
+        self._wall = wall_clock or _local_now
+        self._lock = threading.Lock()
+        self._last_activity = clock()
+        self._wake_until = 0.0
+
+    @classmethod
+    def from_config(cls, cfg):
+        cfg = cfg or {}
+        try:
+            idle = float(cfg.get(CFG_DIM_IDLE_S, DEFAULT_DIM_IDLE_S))
+        except (TypeError, ValueError):
+            idle = DEFAULT_DIM_IDLE_S
+        try:
+            factor = float(cfg.get(CFG_DIM_FACTOR, DEFAULT_DIM_FACTOR))
+        except (TypeError, ValueError):
+            factor = DEFAULT_DIM_FACTOR
+        return cls(idle_s=idle, factor=factor,
+                   night_dim=cfg.get(CFG_NIGHT_DIM, True))
+
+    def _dimmed_locked(self, now) -> bool:
+        if now < self._wake_until:
+            return False
+        if self.idle_s > 0 and now - self._last_activity >= self.idle_s:
+            return True
+        if self.night_dim and is_night_hour(self._wall().hour):
+            # At night, only the wake grace (above) keeps it bright; the
+            # idle timer alone would re-dim 5 min after the last tap,
+            # which is also fine, but night means dim by default.
+            return now - self._last_activity >= DIM_WAKE_GRACE_S
+        return False
+
+    def is_dimmed(self, now=None) -> bool:
+        with self._lock:
+            return self._dimmed_locked(self._clock() if now is None else now)
+
+    def brightness_factor(self, now=None) -> float:
+        """1.0 when bright, self.factor when dimmed."""
+        return self.factor if self.is_dimmed(now) else 1.0
+
+    def note_activity(self, now=None) -> bool:
+        """Record a tap/key. True = consumed as wake (no page change)."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            was_dimmed = self._dimmed_locked(now)
+            self._last_activity = now
+            if was_dimmed:
+                self._wake_until = now + DIM_WAKE_GRACE_S
+            return was_dimmed
+
+
+def apply_dim(image, factor):
+    """Return a pixel-scaled copy of an RGB image (factor 0..1).
+
+    LUT point() is a C path, cheap at 480x320. factor >= 1 returns the
+    image unchanged. Non-RGB images are converted first.
+    """
+    if factor is None or factor >= 1.0:
+        return image
+    factor = max(0.0, float(factor))
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    lut = [min(255, int(round(i * factor))) for i in range(256)]
+    return rgb.point(lut * 3)
 
 
 # ---------------------------------------------------------------- facts
@@ -667,6 +775,7 @@ class FactsCache:
         self.ttl = ttl or {"network": 10.0, "system": 5.0, "header": 5.0}
         self._data = {}
         self._busy = set()
+        self._errors = {}   # name -> consecutive refresh failures
         self._lock = threading.Lock()
 
     def get(self, name):
@@ -687,12 +796,24 @@ class FactsCache:
         return entry[1] if entry else {}
 
     def _refresh(self, name):
+        # Keep last-good: a failed/empty refresh must not blank the glass
+        # (the old code overwrote good facts with {} on any exception).
+        # The timestamp still advances, so a broken fetcher retries at TTL
+        # cadence instead of on every frame.
         try:
             value = self.fetchers[name]()
+            ok = bool(value)
         except Exception:
-            value = {}
+            value, ok = None, False
         with self._lock:
-            self._data[name] = (time.monotonic(), value)
+            old = self._data.get(name)
+            if ok:
+                self._data[name] = (time.monotonic(), value)
+                self._errors.pop(name, None)
+            else:
+                self._errors[name] = self._errors.get(name, 0) + 1
+                keep = old[1] if old and old[1] else {}
+                self._data[name] = (time.monotonic(), keep)
             self._busy.discard(name)
 
 
@@ -3689,7 +3810,7 @@ def render_page(disp, page, image, draw, W, H, facts_cache=None):
     return render_dashboard(disp, image, draw, W, H, facts_cache)
 
 
-def render_stopped_frame(size=LANDSCAPE, fontdir=None, note=None, title="Ragnar stopped"):
+def render_stopped_frame(size=LANDSCAPE, fontdir=None, note=None, title="Ragnar stopped", title_color=None):
     """Clean last frame for shutdown: says Ragnar stopped, and when.
 
     Also used for the start-up frame (title="Starting Ragnar"), which stays
@@ -3736,7 +3857,7 @@ def render_stopped_frame(size=LANDSCAPE, fontdir=None, note=None, title="Ragnar 
     note_lh = small.size + 5
     block_h = title_h + 14 + stamp_h + 8 + note_lh * len(note_lines)
     y = max(margin, (H - block_h) / 2)
-    d.text((W / 2, y + title_h / 2), title, font=big, fill=COLORS["title"], anchor="mm")
+    d.text((W / 2, y + title_h / 2), title, font=big, fill=title_color or COLORS["title"], anchor="mm")
     y += title_h + 14
     d.text((W / 2, y + stamp_h / 2), stamp, font=small, fill=COLORS["ink"], anchor="mm")
     y += stamp_h + 8
@@ -3744,6 +3865,20 @@ def render_stopped_frame(size=LANDSCAPE, fontdir=None, note=None, title="Ragnar 
         d.text((W / 2, y + note_lh / 2), line, font=small, fill=COLORS["dim"], anchor="mm")
         y += note_lh
     return img
+
+
+def render_error_frame(size=LANDSCAPE, fontdir=None, message=""):
+    """Crash frame: visible error instead of a black/blank panel.
+
+    Reuses the stopped-frame layout (same fonts, fitted text) with a red
+    title and the exception summary as the note. The renderer keeps
+    retrying with backoff behind this frame; it clears on the next good
+    frame.
+    """
+    msg = " ".join(str(message or "renderer error").split())[:160]
+    return render_stopped_frame(size=size, fontdir=fontdir,
+                                title="Display error", note=msg,
+                                title_color=COLORS["bad"])
 
 
 # ---------------------------------------------------------------- inputs

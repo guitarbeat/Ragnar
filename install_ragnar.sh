@@ -1292,7 +1292,19 @@ install_pisugar_server() {
     log "INFO" "Installing PiSugar power manager server..."
     echo -e "${BLUE}Downloading and installing PiSugar power manager...${NC}"
 
-    if curl -sSL http://cdn.pisugar.com/release/pisugar-power-manager.sh | sudo bash; then
+    # HTTPS + pinned SHA-256 (verified 2026-12-26 against the live script,
+    # which itself downloads its packages over HTTPS). Never pipe plain
+    # HTTP into sudo bash: a LAN attacker could swap the script. If PiSugar
+    # republishes, the hash check fails closed; update the pin after
+    # reviewing the new script.
+    local pisugar_url="https://cdn.pisugar.com/release/pisugar-power-manager.sh"
+    local pisugar_sha256="0d220eedc138ab6b3a8a2068e48928f0c431422f757cb8c8ed4a4f06264a15b8"
+    local pisugar_tmp
+    pisugar_tmp="$(mktemp)"
+    if curl -fsSL --proto '=https' --tlsv1.2 "$pisugar_url" -o "$pisugar_tmp" \
+        && echo "$pisugar_sha256  $pisugar_tmp" | sha256sum -c - >/dev/null 2>&1 \
+        && sudo bash "$pisugar_tmp"; then
+        rm -f "$pisugar_tmp"
         log "SUCCESS" "PiSugar server installed successfully"
         echo -e "${GREEN}✓ PiSugar server installed${NC}"
 
@@ -1304,10 +1316,11 @@ install_pisugar_server() {
             log "SUCCESS" "PiSugar server service started"
         fi
     else
-        log "WARNING" "PiSugar server installation failed"
+        rm -f "$pisugar_tmp"
+        log "WARNING" "PiSugar server installation failed (download or SHA-256 pin mismatch)"
         echo -e "${YELLOW}⚠ PiSugar server installation failed${NC}"
-        echo -e "${YELLOW}  You can install it manually later:${NC}"
-        echo -e "${YELLOW}  curl http://cdn.pisugar.com/release/pisugar-power-manager.sh | sudo bash${NC}"
+        echo -e "${YELLOW}  Download it over HTTPS, review it, then run it manually:${NC}"
+        echo -e "${YELLOW}  curl -fsSL --proto '=https' --tlsv1.2 $pisugar_url -o /tmp/pisugar.sh${NC}"
     fi
 }
 
@@ -2519,9 +2532,17 @@ deploy_docker() {
     #    Raspberry Pi OS, Debian and Ubuntu).
     if ! command -v docker >/dev/null 2>&1; then
         log "INFO" "Docker not installed — installing via get.docker.com ..."
-        if curl -fsSL https://get.docker.com | sh; then
+        # Vendor convenience script over HTTPS, downloaded to a file first
+        # (not piped) so a truncated download cannot half-execute. Docker
+        # rotates this script without a published hash, so no pin; prefer
+        # the distro docker.io package where available.
+        local docker_tmp
+        docker_tmp="$(mktemp)"
+        if curl -fsSL --proto '=https' --tlsv1.2 https://get.docker.com -o "$docker_tmp" && sh "$docker_tmp"; then
+            rm -f "$docker_tmp"
             log "SUCCESS" "Docker engine installed"
         else
+            rm -f "$docker_tmp"
             log "ERROR" "Docker install failed. Install Docker yourself, then run:"
             log "INFO" "  cd $repo_dir && docker compose up -d --build"
             return 1

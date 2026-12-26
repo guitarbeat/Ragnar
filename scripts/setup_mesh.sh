@@ -106,15 +106,20 @@ install_tailscale() {
     # The vendor script handles Debian/Ubuntu/Raspbian across architectures and
     # is what Tailscale's own docs prescribe; reimplementing repo setup per
     # distro here would be a second thing to keep correct.
+    # HTTPS vendor script, downloaded to a file first (not piped) so a
+    # truncated download cannot half-execute. Tailscale publishes no stable
+    # hash for it, so no pin.
+    _ts_tmp="$(mktemp)"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL https://tailscale.com/install.sh | sh >/dev/null 2>&1
+        curl -fsSL --proto '=https' --tlsv1.2 https://tailscale.com/install.sh -o "$_ts_tmp" && sh "$_ts_tmp" >/dev/null 2>&1
     elif command -v wget >/dev/null 2>&1; then
-        wget -qO- https://tailscale.com/install.sh | sh >/dev/null 2>&1
+        wget -qO "$_ts_tmp" https://tailscale.com/install.sh && sh "$_ts_tmp" >/dev/null 2>&1
     else
         mesh_log "ERROR" "Neither curl nor wget is available — cannot install Tailscale"
         return 1
     fi
 
+    rm -f "$_ts_tmp"
     if ! command -v tailscale >/dev/null 2>&1; then
         mesh_log "ERROR" "Tailscale installation failed"
         return 1
