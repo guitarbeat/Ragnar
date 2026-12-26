@@ -429,12 +429,12 @@ def _draw_lamp_pill(disp, draw, x, cy, rgb=True):
     st = lamp_status()
     ok = bool(st.get("ok"))
     known = bool(st.get("known"))
-    label = "LAMP OK" if ok else ("LAMP DOWN" if known else "LAMP ?")
+    label = "LAMP READY" if ok else ("LAMP DOWN" if known else "LAMP ?")
     f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
     w = int(f.getlength(label) + 30)
     col = (90, 235, 130) if ok else ((255, 95, 85) if known else (146, 152, 166))
     if rgb:
-        _rrect(draw, (x, cy - 10, x + w, cy + 10), 8, fill=(18, 17, 22), outline=col, width=1)
+        _rrect(draw, (x, cy - 11, x + w, cy + 11), 10, fill=(33, 26, 34), outline=col, width=1)
         draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), fill=col)
         draw.text((x + 21, cy), label, font=f, fill=(238, 238, 230), anchor="lm")
     else:
@@ -820,11 +820,19 @@ def _font(disp, name, size, fallback="Arial.ttf"):
 
 
 def _rrect(draw, box, radius, **kw):
+    if radius >= 7:
+        radius += 3  # rounder, friendlier corners on the glass
     try:
         draw.rounded_rectangle(box, radius=radius, **kw)
     except Exception:
         kw.pop("width", None)
         draw.rectangle(box, **kw)
+        return
+    fill = kw.get("fill")
+    if isinstance(fill, tuple) and len(fill) == 3 and max(fill) < 90:
+        x0, y0, x1, y1 = box
+        draw.line((x0 + radius, y0 + 1, x1 - radius, y0 + 1),
+                  fill=tuple(min(255, c + 22) for c in fill), width=1)
 
 
 def _title(disp):
@@ -2259,18 +2267,76 @@ def _dashboard_mode(sd):
 #     stat badges (three per side), recon row at the bottom, centred page dots.
 #   Network/System: centred gold title + subtitle pill, cards, footer
 #     "FREYDIS" + dots + Wi-Fi bars + battery between the bottom corners.
-VIKINGC_CARD = (18, 17, 22)
-VIKINGC_BORDER = (84, 70, 42)
-VIKINGC_GOLD = (255, 200, 90)
-VIKINGC_GOLD_DIM = (185, 145, 68)
-VIKINGC_INK = (238, 238, 230)
-VIKINGC_DIM = (146, 152, 166)
-VIKINGC_MUTED = (102, 108, 122)
-VIKINGC_DIV = (54, 48, 36)
-VIKINGC_BUBBLE_BG = (214, 214, 204)
-VIKINGC_BUBBLE_EDGE = (135, 138, 132)
-VIKINGC_DOT_OFF = (115, 120, 132)
+VIKINGC_BG = (17, 12, 18)          # deep plum-brown night glass, never pure black
+VIKINGC_CARD = (33, 26, 34)        # warm raised panel
+VIKINGC_CARD_SOFT = (27, 21, 29)   # quieter secondary panel
+VIKINGC_BORDER = (96, 74, 62)      # soft ember-bronze, not a shout
+VIKINGC_GOLD = (255, 196, 102)
+VIKINGC_GOLD_DIM = (214, 168, 104)
+VIKINGC_EMBER = (255, 138, 76)
+VIKINGC_INK = (244, 238, 228)
+VIKINGC_DIM = (196, 186, 178)      # warm and readable at arm's length
+VIKINGC_MUTED = (150, 140, 140)
+VIKINGC_DIV = (72, 58, 58)
+VIKINGC_BUBBLE_BG = (238, 226, 205)  # warm cream, less glare than white
+VIKINGC_BUBBLE_EDGE = (196, 164, 128)
+VIKINGC_DOT_OFF = (128, 112, 112)
 _VIKINGC_ART_CACHE = {}
+
+
+def _greeting(now=None):
+    """Time-aware, plain and warm. One line, no fortune cookie."""
+    h = (now or _local_now()).hour
+    if h < 5:
+        return "Still up, Aaron"
+    if h < 12:
+        return "Good morning, Aaron"
+    if h < 17:
+        return "Good afternoon, Aaron"
+    if h < 22:
+        return "Good evening, Aaron"
+    return "Winding down, Aaron"
+
+
+def _warm_bg(image, draw, W, H, accent=None):
+    """Night-glass background: vertical plum gradient, a soft ember glow
+    near the top, and a sparse deterministic ember/star field. Cheap,
+    static, no flicker between frames."""
+    top, bottom = (26, 17, 28), (12, 9, 15)
+    for y in range(H):
+        f = y / max(1, H - 1)
+        draw.line((0, y, W, y), fill=tuple(int(top[i] + (bottom[i] - top[i]) * f) for i in range(3)))
+    # Soft glow: concentric translucent ellipses on an overlay.
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    base = accent or VIKINGC_EMBER
+    for r, a in ((150, 8), (110, 11), (74, 15), (44, 19)):
+        gd.ellipse((W // 2 - r, 58 - r // 2, W // 2 + r, 58 + r // 2),
+                   fill=(base[0], base[1], base[2], a))
+    # Embers: fixed pseudo-random points, warm, tiny, sparse.
+    seed = 1234567
+    for _ in range(46):
+        seed = (seed * 1103515245 + 12345) % (2 ** 31)
+        x = seed % W
+        seed = (seed * 1103515245 + 12345) % (2 ** 31)
+        y = seed % H
+        seed = (seed * 1103515245 + 12345) % (2 ** 31)
+        a = 28 + seed % 60
+        col = (255, 170, 100, a) if seed % 3 else (210, 200, 230, a // 2)
+        gd.ellipse((x, y, x + 1, y + 1), fill=col)
+    base_img = image.convert("RGBA")
+    base_img.alpha_composite(glow)
+    image.paste(base_img.convert(image.mode))
+
+
+def _soft_card(draw, box, radius=14, fill=None, outline=None):
+    """Panel with a gentle top highlight so cards feel lifted, not stamped."""
+    fill = fill or VIKINGC_CARD
+    outline = outline or VIKINGC_BORDER
+    _rrect(draw, box, radius, fill=fill, outline=outline, width=1)
+    x0, y0, x1, y1 = box
+    draw.line((x0 + radius, y0 + 1, x1 - radius, y0 + 1),
+              fill=tuple(min(255, c + 26) for c in fill), width=1)
 
 
 def _vikingc_asset(disp, name):
@@ -2347,18 +2413,19 @@ def _vikingc_ornaments(disp, image, W, H):
     image.paste(base.convert(image.mode))
 
 
-def _vikingc_dots(draw, cx, cy, active_idx, total=4):
-    sp = 15
+def _vikingc_dots(draw, cx, cy, active_idx, total=4, hint=True):
+    sp = 17
     start = cx - ((total - 1) * sp) / 2.0
     for i in range(total):
         x = start + i * sp
         if i == active_idx:
-            draw.ellipse((x - 5, cy - 5, x + 5, cy + 5), fill=VIKINGC_GOLD)
+            _rrect(draw, (x - 8, cy - 4, x + 8, cy + 4), 4, fill=VIKINGC_EMBER)
         else:
-            draw.ellipse((x - 4.5, cy - 4.5, x + 4.5, cy + 4.5), outline=VIKINGC_DOT_OFF, width=1)
-    # tap hint chevron: tap anywhere for next page
-    hx = start + (total - 1) * sp + 14
-    draw.line((hx, cy - 5, hx + 6, cy, hx, cy + 5), fill=VIKINGC_DIM, width=2)
+            draw.ellipse((x - 3.5, cy - 3.5, x + 3.5, cy + 3.5), fill=VIKINGC_DOT_OFF)
+    if hint:
+        # tap hint chevron: tap anywhere for next page
+        hx = start + (total - 1) * sp + 16
+        draw.line((hx, cy - 5, hx + 6, cy, hx, cy + 5), fill=VIKINGC_DIM, width=2)
 
 
 def _vikingc_short_name(disp):
@@ -2374,13 +2441,13 @@ def _vikingc_footer(disp, draw, W, H, page_idx, hdr, net):
     """Network/System footer: FREYDIS left, dots centre, Wi-Fi bars + battery right."""
     hdr = hdr or {}
     net = net or {}
-    _draw_lamp_pill(disp, draw, 36, 462, rgb=True)
-    _vikingc_dots(draw, W // 2, 462, page_idx, len(PAGES))
+    _draw_lamp_pill(disp, draw, 8, 462, rgb=True)
+    _vikingc_dots(draw, 168, 462, page_idx, len(PAGES), hint=False)
     ssid = hdr.get("ssid") or net.get("ssid") or ""
     lvl = wifi_level(hdr.get("dbm"))
     if lvl is None and ssid:
         lvl = 2
-    x = 198
+    x = 222
     for i in range(4):
         bh = 4 + i * 3
         bx = x + i * 4
@@ -2390,7 +2457,7 @@ def _vikingc_footer(disp, draw, W, H, page_idx, hdr, net):
     if pct is None:
         return
     pct = max(0.0, min(100.0, float(pct)))
-    bx = 220
+    bx = 244
     draw.rounded_rectangle((bx, 457, bx + 20, 467), radius=2, outline=VIKINGC_INK, width=1)
     draw.rectangle((bx + 20, 460, bx + 22, 464), fill=VIKINGC_INK)
     fw = max(2, int(round(16 * pct / 100.0)))
@@ -2590,7 +2657,7 @@ def _vikingc_bubble(disp, draw, box, tail_x, tail_h=16):
 def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
     sd = disp.shared_data
     hdr, net = _hdr(facts_cache), _net(facts_cache)
-    draw.rectangle((0, 0, W, H), fill=(0, 0, 0))
+    _warm_bg(image, draw, W, H)
 
     # 1. Gold name + compact status strip.
     cfg = getattr(sd, "config", None) or {}
@@ -2636,10 +2703,20 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
     if ssid and mode_left - sx > 20:
         draw.text((sx, 56), clip_text(ssid_f, ssid, mode_left - sx), font=ssid_f, fill=VIKINGC_DIM, anchor="lm")
 
-    # 2. Speech bubble under the band, tail down at Freydis.
-    _vikingc_bubble(disp, draw, (14, 98, W - 14, 178), W // 2)
+    # 2. Greeting, then speech bubble, tail down at Freydis.
+    draw.text((W / 2, 96), _greeting(),
+              font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
+              fill=VIKINGC_GOLD_DIM, anchor="mm")
+    _vikingc_bubble(disp, draw, (14, 106, W - 14, 182), W // 2)
 
     # 3. Freydis centred, six gold-outlined stat badges.
+    _halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    _hd = ImageDraw.Draw(_halo)
+    for _r, _a in ((96, 16), (76, 22), (58, 28)):
+        _hd.ellipse((W // 2 - _r, 292 - _r, W // 2 + _r, 292 + _r),
+                    fill=(255, 150, 80, _a))
+    _base = image.convert("RGBA"); _base.alpha_composite(_halo)
+    image.paste(_base.convert(image.mode))
     _vikingc_avatar(disp, image, sd)
 
     def stat(key):
@@ -2695,18 +2772,18 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
                   fill=VIKINGC_INK, anchor="mm")
 
     # 5. Lamp pill left, centred page dots, clock right (stale-frame detector).
-    _draw_lamp_pill(disp, draw, 36, 462, rgb=True)
+    _draw_lamp_pill(disp, draw, 8, 462, rgb=True)
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    draw.text((W - 36, 462), stamp, font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
+    draw.text((W - 10, 462), stamp, font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
               fill=VIKINGC_INK, anchor="rm")
-    _vikingc_dots(draw, W // 2, 462, 0, len(PAGES))
+    _vikingc_dots(draw, 182, 462, 0, len(PAGES))
     _vikingc_ornaments(disp, image, W, H)
 
 
 def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
     facts = facts or {}
     hdr = hdr or {}
-    draw.rectangle((0, 0, W, H), fill=(0, 0, 0))
+    _warm_bg(image, draw, W, H)
     draw.text((W / 2, 10), "NETWORK", font=_font(disp, "Viking.TTF", 20, fallback="Arial.ttf"),
               fill=VIKINGC_GOLD, anchor="mt")
     _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
@@ -2731,7 +2808,7 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
     # Primary endpoint card.
     _rrect(draw, (10, 98, W - 10, 172), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
-    draw.text((20, 108), "DASHBOARD URL", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+    draw.text((20, 108), "OPEN THE DASHBOARD", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
     draw.text((W - 20, 108), stamp, font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
               fill=VIKINGC_DIM, anchor="rt")
@@ -2774,7 +2851,7 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
         draw.text((x0 + 10, y0 + 27), val, font=vf, fill=col, anchor="lt")
 
     # Interface rows.
-    draw.text((20, 304), "INTERFACES", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+    draw.text((20, 304), "CONNECTIONS", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     ifaces = sorted(facts.get("interfaces") or [], key=lambda i: (not i.get("ip"), i.get("name", "")))
     if_f = _font(disp, "DejaVuSansMono.ttf", 12, fallback="Arial.ttf")
     n = len(ifaces)
@@ -2808,7 +2885,7 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     facts = facts or {}
     hdr = hdr or {}
     net = net or {}
-    draw.rectangle((0, 0, W, H), fill=(0, 0, 0))
+    _warm_bg(image, draw, W, H)
     draw.text((W / 2, 10), "SYSTEM", font=_font(disp, "Viking.TTF", 20, fallback="Arial.ttf"),
               fill=VIKINGC_GOLD, anchor="mt")
     _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
@@ -2830,7 +2907,7 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
 
     # Hero thermal + status banner.
     _rrect(draw, (10, 98, W - 10, 164), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-    draw.text((22, 109), "CPU TEMP", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+    draw.text((22, 109), "PI TEMPERATURE", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     draw.text((22, 126), f"{temp:.0f}°C" if temp is not None else "?",
               font=_font(disp, "ArialB.TTF", 26, fallback="Arial.ttf"), fill=VIKINGC_INK, anchor="lt")
     t = temp or 0
@@ -2896,11 +2973,11 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
 
     # Build & Wi-Fi strip.
     _rrect(draw, (10, 374, W - 10, 438), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-    draw.text((22, 386), "RAGNAR BUILD", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+    draw.text((22, 386), "BUILD", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     draw.text((22, 406), str(facts.get("version") or "?"),
               font=_font(disp, "DejaVuSansMono.ttf", 16, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="lt")
     draw.line((146, 384, 146, 428), fill=VIKINGC_DIV, width=1)
-    draw.text((160, 386), "WIFI NETWORK", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+    draw.text((160, 386), "WI-FI", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     ssid = hdr.get("ssid") or net.get("ssid") or ""
     wf = _font(disp, "ArialB.TTF", 13, fallback="Arial.ttf")
     draw.text((160, 407), clip_text(wf, ssid or "not on Wi-Fi", W - 20 - 160), font=wf,
@@ -3389,7 +3466,11 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
     rgb = getattr(image, "mode", "1") == "RGB"
     st = lamp_status()
     ok = bool(st.get("ok"))
-    draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
+    if W < H and rgb:
+        _lamp_rgb = ((st.get("state") or {}).get("rgb"))
+        _warm_bg(image, draw, W, H, accent=tuple(_lamp_rgb) if _lamp_rgb else None)
+    else:
+        draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
     if W < H and rgb:
         draw.text((W / 2, 10), "LAMP", font=_font(disp, "Viking.TTF", 20, fallback="Arial.ttf"),
                   fill=VIKINGC_GOLD, anchor="mt")
@@ -3403,12 +3484,21 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         rgb_val = state.get("rgb")
         _rrect(draw, (10, 78, W - 10, 152), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
         col = _c(disp, draw, "good") if ok else _c(disp, draw, "bad")
-        draw.ellipse((24, 94, 46, 116), fill=col)
-        draw.text((56, 105), "ONLINE" if ok else "OFFLINE",
-                  font=_font(disp, "ArialB.TTF", 28, fallback="Arial.ttf"), fill=col, anchor="lm")
+        hero = "Glowing" if (ok and state.get("power")) else ("Ready" if ok else "Needs help")
+        draw.ellipse((24, 96, 42, 114), fill=col)
+        draw.text((52, 105), hero,
+                  font=_font(disp, "ArialB.TTF", 30, fallback="Arial.ttf"), fill=VIKINGC_INK, anchor="lm")
         if rgb_val:
-            draw.ellipse((W - 76, 88, W - 28, 136), fill=tuple(rgb_val), outline=VIKINGC_BORDER, width=2)
-        health = st.get("health") or ("Alexa can reach the lamp" if ok else "Check Pi and lamp power")
+            cxg, cyg = W - 52, 112
+            for r, a in ((34, 36), (27, 60), (21, 110)):
+                glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+                ImageDraw.Draw(glow).ellipse((cxg - r, cyg - r, cxg + r, cyg + r),
+                                             fill=(rgb_val[0], rgb_val[1], rgb_val[2], a))
+                base_img = image.convert("RGBA"); base_img.alpha_composite(glow)
+                image.paste(base_img.convert(image.mode))
+            draw.ellipse((cxg - 17, cyg - 17, cxg + 17, cyg + 17),
+                         fill=tuple(rgb_val), outline=(255, 240, 220), width=2)
+        health = st.get("health") or ("Alexa can reach your lamp" if ok else "Check Pi and lamp power")
         draw.text((24, 136), clip_text(_font(disp, "Arial.ttf", 13, fallback="ArialB.TTF"), health, W - 48),
                   font=_font(disp, "Arial.ttf", 13, fallback="ArialB.TTF"), fill=VIKINGC_INK, anchor="lm")
         # Inferred lamp state line
@@ -3425,7 +3515,7 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
             bits.append(f"{state['level']}%")
         if state.get("at"):
             bits.append(fmt_duration(max(0, int(time.time() - state["at"]))) + " ago")
-        state_txt = "  -  ".join(bits) if bits else "No commands seen since bridge start"
+        state_txt = "  ·  ".join(bits) if bits else "Ask Alexa for a color when ready"
         draw.text((W / 2, 166), clip_text(_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"), state_txt, W - 24),
                   font=_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
         # Detail rows
@@ -3433,9 +3523,7 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         bt_txt = "held (app?)" if bt else ("free" if bt is False else "unknown")
         _rssi = st.get("rssi") or {}
         if _rssi.get("dbm") is not None:
-            sig_txt = f"{_rssi['dbm']} dBm {_rssi.get('quality') or ''}".strip()
-            if _rssi.get("min_dbm") is not None and _rssi.get("max_dbm") is not None:
-                sig_txt += f"  {_rssi['min_dbm']}..{_rssi['max_dbm']}"
+            sig_txt = f"{_rssi['dbm']} dBm · {_rssi.get('quality') or ''}".strip()
             sig_tone = "good" if _rssi["dbm"] >= -75 else ("warn" if _rssi["dbm"] >= -85 else "bad")
         elif st.get("bt_rssi") is not None:
             sig_txt = f"{st['bt_rssi']} dBm {rssi_quality(st['bt_rssi']) or ''}".strip()
@@ -3469,7 +3557,7 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
         val_f = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
         for lab, val, tn in rows:
-            draw.text((22, y), lab.upper(), font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lm")
+            draw.text((22, y), lab, font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lm")
             c = VIKINGC_INK if tn == "ink" else _c(disp, draw, tn)
             draw.text((W - 22, y), clip_text(val_f, val, 185), font=val_f, fill=c, anchor="rm")
             if lab == "Signal":
@@ -3477,12 +3565,12 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
                 for i in range(4):
                     bh = 5 + i * 3
                     bx = 92 + i * 9
-                    draw.rectangle((bx, y + 7 - bh, bx + 6, y + 7),
-                                   fill=_c(disp, draw, sig_tone) if i < bars else VIKINGC_BORDER)
+                    _rrect(draw, (bx, y + 7 - bh, bx + 6, y + 7), 2,
+                           fill=_c(disp, draw, sig_tone) if i < bars else VIKINGC_BORDER)
             y += 24
         # Recent commands
         _rrect(draw, (10, 344, W - 10, 408), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        draw.text((22, 350), "RECENT COMMANDS", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
+        draw.text((22, 350), "RECENTLY", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
         hist = st.get("history") or []
         if hist:
             hy = 366
