@@ -35009,7 +35009,21 @@ function sortProcesses(sortBy) {
         });
 }
 
+function fetchLampStatus() {
+    fetch('/api/lamp/status').then(r => r.json()).then(d => {
+        const s = document.getElementById('lamp-card-status');
+        const sub = document.getElementById('lamp-card-details');
+        if (!s || !sub) return;
+        s.textContent = d.running ? 'Online' : 'Offline';
+        sub.textContent = d.running
+            ? ('Matter ' + (d.udp_5541_listening ? 'listening' : 'not listening')
+               + (d.last_command ? ' · ' + d.last_command : ''))
+            : 'matter-lamp container not running';
+        sub.title = sub.textContent;
+    }).catch(() => {});
+}
 function refreshSystemStatus() {
+    fetchLampStatus();
     fetchSystemStatus();
     fetchNetworkStats();
     fetchPowerDetail();

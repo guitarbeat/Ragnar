@@ -433,6 +433,59 @@ def ble_status():
     })
 
 
+
+# ---------------------------------------------------------------------------
+# Corner Lamp (matter-lamp container): Alexa Matter bridge for the MELK-OA21
+# Bluetooth lamp. Read-only status for the System tab tile. The bridge owns
+# BLE connections to the lamp; Ragnar BLE features grabbing hci0 break it.
+# ---------------------------------------------------------------------------
+def _lamp_running():
+    try:
+        out = subprocess.run(['docker', 'inspect', '-f', '{{.State.Status}}', 'matter-lamp'],
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout.strip() == 'running'
+    except Exception:
+        return False
+
+
+@app.route('/api/lamp/status', methods=['GET'])
+def lamp_status():
+    running = _lamp_running()
+    udp_listening = False
+    try:
+        out = subprocess.run(['ss', '-uln'], capture_output=True, text=True, timeout=5)
+        udp_listening = ':5541' in out.stdout
+    except Exception:
+        pass
+    last_command = None
+    last_result = None
+    if running:
+        try:
+            out = subprocess.run(['docker', 'logs', '--tail', '200', 'matter-lamp'],
+                                 capture_output=True, text=True, timeout=5)
+            for line in (out.stdout + out.stderr).splitlines():
+                if 'Corner Lamp' in line and '->' not in line:
+                    last_command = line.strip()[-120:]
+                elif line.strip().startswith('->'):
+                    last_result = line.strip()[-120:]
+        except Exception:
+            pass
+    data_mtime = None
+    try:
+        data_mtime = datetime.fromtimestamp(
+            os.path.getmtime(os.path.expanduser('~/matter-lamp-data')),
+            timezone.utc).isoformat()
+    except Exception:
+        pass
+    return jsonify({
+        'running': running,
+        'udp_5541_listening': udp_listening,
+        'last_command': last_command,
+        'last_result': last_result,
+        'data_mtime': data_mtime,
+    })
+
+
 @app.route('/api/ble/toggle', methods=['POST'])
 def ble_toggle():
     payload = request.get_json(silent=True) or {}
@@ -464,7 +517,19 @@ def ble_toggle():
     shared_data.save_config()
 
     with _ble_op_lock:
-        return _ble_apply_toggle(enable, needs_restart)
+        resp = _ble_apply_toggle(enable, needs_restart)
+    if enable and _lamp_running():
+        # Warning only: BLE peripheral/HID/pentest on hci0 contends with the
+        # matter-lamp bridge, so Alexa lamp control will break while BLE runs.
+        try:
+            body, status = resp if isinstance(resp, tuple) else (resp, 200)
+            data = body.get_json(silent=True) or {}
+            data['warning'] = ('matter-lamp is running: enabling BLE will break '
+                               'Alexa Corner Lamp control until BLE is disabled.')
+            return jsonify(data), status
+        except Exception:
+            pass
+    return resp
 
 
 def _ble_apply_toggle(enable, needs_restart):
