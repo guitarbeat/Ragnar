@@ -1011,7 +1011,7 @@ function routeFromHash() {
     const known = new Set([
         'dashboard', 'network', 'wifidef', 'discovered', 'rusense', 'pentest',
         'threat-intel', 'traffic', 'adv-vuln', 'wardriving', 'epaper', 'files',
-        'system', 'connect', 'mesh', 'terminal', 'config',
+        'system', 'lamp', 'connect', 'mesh', 'terminal', 'config',
     ]);
     if (!known.has(tab)) return false;
     try {
@@ -1523,6 +1523,10 @@ function showTab(tabName) {
     if (systemMonitoringInterval && tabName !== 'system') {
         clearInterval(systemMonitoringInterval);
         systemMonitoringInterval = null;
+    }
+    if (typeof _lampPageInterval !== 'undefined' && _lampPageInterval && tabName !== 'lamp') {
+        clearInterval(_lampPageInterval);
+        _lampPageInterval = null;
     }
 
     // Mesh File Transfer polling only runs while the transfer view is on screen.
@@ -14701,6 +14705,9 @@ async function loadTabData(tabName) {
         case 'system':
             // Always load system (uses intervals)
             loadSystemData();
+            break;
+        case 'lamp':
+            refreshLampPage();
             break;
         case 'netkb':
             // Always load netkb
@@ -35022,6 +35029,84 @@ function fetchLampStatus() {
         sub.title = sub.textContent;
     }).catch(() => {});
 }
+
+// ── Corner Lamp screen ────────────────────────────────────────────────────
+let _lampPageInterval = null;
+function _lampAge(iso) {
+    if (!iso) return '—';
+    const mins = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+    if (mins < 1) return 'just now';
+    if (mins < 60) return mins + ' min ago';
+    const hrs = Math.round(mins / 60);
+    if (hrs < 48) return hrs + ' h ago';
+    return Math.round(hrs / 24) + ' d ago';
+}
+function _lampRender(d) {
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const online = !!d.running;
+    set('lamp-page-state', online ? 'Online' : 'Offline');
+    const dot = document.getElementById('lamp-page-dot');
+    if (dot) dot.className = 'w-5 h-5 rounded-full shrink-0 ' + (online ? 'bg-green-500 pulse-glow' : 'bg-red-500');
+    set('lamp-page-sub', online
+        ? 'Alexa can reach the lamp through the Matter bridge.'
+        : 'Bridge container is not running. Alexa cannot reach the lamp.');
+    set('lamp-page-bridge', online ? 'Running' : (d.container_status || 'Down'));
+    set('lamp-page-bridge-sub', 'Matter port 5541 ' + (d.udp_5541_listening ? 'listening' : 'not listening')
+        + (d.restarts ? ' · ' + d.restarts + ' restarts' : ''));
+    set('lamp-page-bt', d.bt_connected ? 'Held' : 'Free');
+    set('lamp-page-bt-sub', d.bt_connected
+        ? 'Something holds the lamp. Close Magic Lantern if Alexa fails.'
+        : 'No one is holding the lamp. Ready for commands.');
+    set('lamp-page-last', d.last_command || 'None yet');
+    set('lamp-page-last-sub', d.last_result || ' ');
+    set('lamp-page-pairing', _lampAge(d.data_mtime));
+    set('lamp-page-pi', (d.pi_temp_c != null ? 'Pi ' + d.pi_temp_c + '°C' : '')
+        + (Array.isArray(d.load) ? ' · load ' + d.load[0] : ''));
+}
+function refreshLampPage() {
+    fetch('/api/lamp/status').then(r => r.json()).then(_lampRender).catch(() => {});
+    if (!_lampPageInterval) {
+        _lampPageInterval = setInterval(() => {
+            if (typeof currentTab !== 'undefined' && currentTab === 'lamp') {
+                fetch('/api/lamp/status').then(r => r.json()).then(_lampRender).catch(() => {});
+            }
+        }, 5000);
+    }
+}
+function lampCommand(name) {
+    const msg = document.getElementById('lamp-page-msg');
+    if (msg) msg.textContent = 'Sending ' + name + '…';
+    fetch('/api/lamp/command', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ command: name })
+    }).then(r => r.json().then(d => ({ status: r.status, d })))
+      .then(({ d }) => {
+          if (msg) msg.textContent = d.ok
+              ? 'Lamp: ' + name + ' ok.'
+              : 'Failed: ' + (d.error || d.detail || 'unknown error');
+          refreshLampPage();
+      })
+      .catch(e => { if (msg) msg.textContent = 'Failed: ' + e.message; });
+}
+async function _refreshKioskLampView() {
+    try {
+        const d = await fetch('/api/lamp/status').then(r => r.json());
+        const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = (v === undefined || v === null || v === '') ? '—' : String(v); };
+        set('kiosk-lamp-state', d.running ? 'Online' : 'Offline');
+        set('kiosk-lamp-bridge', d.container_status || (d.running ? 'running' : 'down'));
+        set('kiosk-lamp-matter', d.udp_5541_listening ? 'listening' : 'not listening');
+        set('kiosk-lamp-bt', d.bt_connected ? 'held' : 'free');
+        set('kiosk-lamp-last', d.last_command || 'none yet');
+        set('kiosk-lamp-result', d.last_result || '—');
+        set('kiosk-lamp-pairing', _lampAge(d.data_mtime));
+        set('kiosk-lamp-pi', (d.pi_temp_c != null ? d.pi_temp_c + '°C' : '—')
+            + (Array.isArray(d.load) ? ' · load ' + d.load[0] : ''));
+    } catch (e) { /* keep last values */ }
+}
+window.refreshLampPage = refreshLampPage;
+window.lampCommand = lampCommand;
+
 function refreshSystemStatus() {
     fetchLampStatus();
     fetchSystemStatus();
@@ -41329,6 +41414,15 @@ async function runKioskDoctor() {
             applyClass();
         } else {
             document.addEventListener('DOMContentLoaded', applyClass, { once: true });
+        }
+        if (window.location.hash === '#lamp') {
+            const applyLamp = () => document.body && document.body.classList.add('kiosk-lamp');
+            if (document.body) applyLamp();
+            else document.addEventListener('DOMContentLoaded', applyLamp, { once: true });
+            window.addEventListener('load', () => {
+                _refreshKioskLampView();
+                setInterval(_refreshKioskLampView, 3000);
+            }, { once: true });
         }
         if (window.location.hash === '#wardriving') {
             window.addEventListener('load', () => {

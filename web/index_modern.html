@@ -883,6 +883,7 @@
                             <button onclick="showTab('epaper')" role="menuitem" class="nav-btn nav-dd-item block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 transition-colors text-sm whitespace-nowrap requires-display" data-tab="epaper">Display</button>
                             <button onclick="showTab('files')" role="menuitem" class="nav-btn nav-dd-item block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 transition-colors text-sm whitespace-nowrap" data-tab="files">Files</button>
                             <button onclick="showTab('system')" role="menuitem" class="nav-btn nav-dd-item block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 transition-colors text-sm whitespace-nowrap" data-tab="system">System</button>
+                            <button onclick="showTab('lamp')" role="menuitem" class="nav-btn nav-dd-item block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 transition-colors text-sm whitespace-nowrap" data-tab="lamp">Corner Lamp</button>
                             <button onclick="showTab('controls')" role="menuitem" class="nav-btn nav-dd-item block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 transition-colors text-sm whitespace-nowrap" data-tab="controls">Controls</button>
                             <button onclick="showTab('connect')" role="menuitem" class="nav-btn nav-dd-item block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 transition-colors text-sm whitespace-nowrap" data-tab="connect">Connect</button>
                         </div>
@@ -925,6 +926,7 @@
                 <button onclick="showTab('epaper')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700 requires-display">Display</button>
                 <button onclick="showTab('files')" data-tab="files" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Files</button>
                 <button onclick="showTab('system')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">System</button>
+                <button onclick="showTab('lamp')" data-tab="lamp" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Corner Lamp</button>
                 <button onclick="showTab('controls')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Controls</button>
                 <button onclick="showTab('connect')" class="block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Connect</button>
                 <button onclick="showTab('mesh')" class="mesh-nav block w-full text-left px-3 py-2 rounded-lg hover:bg-slate-700">Ragnar Mesh</button>
@@ -7090,6 +7092,62 @@
         </div>
 
         <!-- System Tab -->
+
+        <!-- Corner Lamp Tab: Alexa Matter bridge (matter-lamp) status + controls.
+             Big type on purpose: this is the screen Aaron reads on the TFT. -->
+        <div id="lamp-tab" class="tab-content hidden">
+            <div class="glass rounded-xl p-4 sm:p-6">
+                <div class="flex items-center justify-between mb-4 sm:mb-6">
+                    <h2 class="text-xl sm:text-2xl font-bold">Corner Lamp</h2>
+                    <button onclick="refreshLampPage()" class="refresh-btn bg-Ragnar-600 hover:bg-Ragnar-700 text-white px-3 sm:px-4 py-2 rounded-lg transition-colors">Refresh</button>
+                </div>
+                <div class="flex items-center gap-4 mb-6">
+                    <span id="lamp-page-dot" class="w-5 h-5 rounded-full bg-gray-500 shrink-0"></span>
+                    <div>
+                        <div id="lamp-page-state" class="text-4xl sm:text-5xl font-bold leading-none">--</div>
+                        <div id="lamp-page-sub" class="text-sm text-gray-400 mt-2">Checking the bridge…</div>
+                    </div>
+                </div>
+                <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
+                    <div class="glass-card sys-stat">
+                        <div class="sys-stat-label">Matter bridge</div>
+                        <div class="sys-stat-value" id="lamp-page-bridge">--</div>
+                        <div class="sys-stat-sub" id="lamp-page-bridge-sub">&nbsp;</div>
+                    </div>
+                    <div class="glass-card sys-stat">
+                        <div class="sys-stat-label">Bluetooth</div>
+                        <div class="sys-stat-value" id="lamp-page-bt">--</div>
+                        <div class="sys-stat-sub" id="lamp-page-bt-sub">&nbsp;</div>
+                    </div>
+                    <div class="glass-card sys-stat">
+                        <div class="sys-stat-label">Last command</div>
+                        <div class="sys-stat-value" id="lamp-page-last" style="font-size:1rem">--</div>
+                        <div class="sys-stat-sub" id="lamp-page-last-sub">&nbsp;</div>
+                    </div>
+                    <div class="glass-card sys-stat">
+                        <div class="sys-stat-label">Pairing saved</div>
+                        <div class="sys-stat-value" id="lamp-page-pairing" style="font-size:1rem">--</div>
+                        <div class="sys-stat-sub" id="lamp-page-pi">&nbsp;</div>
+                    </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-2 mb-3">
+                    <button onclick="lampCommand('on')" class="px-4 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white font-medium">On</button>
+                    <button onclick="lampCommand('off')" class="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-gray-200 font-medium border border-slate-600">Off</button>
+                    <button onclick="lampCommand('dim')" class="px-4 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white">Dim</button>
+                    <button onclick="lampCommand('bright')" class="px-4 py-2.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white">Bright</button>
+                    <span class="w-px h-8 bg-slate-700 mx-1 hidden sm:block"></span>
+                    <button onclick="lampCommand('warm')" title="Warm" aria-label="Warm" class="w-10 h-10 rounded-full border border-white/20" style="background:#ffa546"></button>
+                    <button onclick="lampCommand('red')" title="Red" aria-label="Red" class="w-10 h-10 rounded-full border border-white/20" style="background:#ff0000"></button>
+                    <button onclick="lampCommand('green')" title="Green" aria-label="Green" class="w-10 h-10 rounded-full border border-white/20" style="background:#00c853"></button>
+                    <button onclick="lampCommand('blue')" title="Blue" aria-label="Blue" class="w-10 h-10 rounded-full border border-white/20" style="background:#0050ff"></button>
+                    <button onclick="lampCommand('cyan')" title="Cyan" aria-label="Cyan" class="w-10 h-10 rounded-full border border-white/20" style="background:#00ffff"></button>
+                    <button onclick="lampCommand('magenta')" title="Magenta" aria-label="Magenta" class="w-10 h-10 rounded-full border border-white/20" style="background:#ff00ff"></button>
+                    <button onclick="lampCommand('purple')" title="Purple" aria-label="Purple" class="w-10 h-10 rounded-full border border-white/20" style="background:#7c00ff"></button>
+                </div>
+                <div id="lamp-page-msg" class="text-sm text-gray-400">Alexa works too. Close the Magic Lantern app if commands stop landing.</div>
+            </div>
+        </div>
+
         <div id="system-tab" class="tab-content hidden">
             <div class="glass rounded-xl p-4 sm:p-6">
                 <div class="flex items-center justify-between mb-4 sm:mb-6">
@@ -10661,6 +10719,22 @@
     <!-- Kiosk wardriving live view (rendered only when body.kiosk-mode is set
          and the URL hash is #wardriving). Sized for 1280x400 Pi Flux landscape.
          Inline display:none guards against stylesheet load order / cache. -->
+    <section id="kiosk-lamp-view" aria-hidden="true" style="display:none;">
+        <div class="kiosk-panel">
+            <div class="kiosk-panel-title">Corner Lamp</div>
+            <div class="kiosk-bignum" id="kiosk-lamp-state" style="font-size:56px">--</div>
+            <div class="kiosk-row"><span class="kiosk-row-label">Bridge</span><span class="kiosk-row-value" id="kiosk-lamp-bridge">—</span></div>
+            <div class="kiosk-row"><span class="kiosk-row-label">Matter 5541</span><span class="kiosk-row-value" id="kiosk-lamp-matter">—</span></div>
+            <div class="kiosk-row"><span class="kiosk-row-label">Bluetooth</span><span class="kiosk-row-value" id="kiosk-lamp-bt">—</span></div>
+        </div>
+        <div class="kiosk-panel">
+            <div class="kiosk-panel-title">Last command</div>
+            <div class="kiosk-subnum" id="kiosk-lamp-last">—</div>
+            <div class="kiosk-row"><span class="kiosk-row-label">Result</span><span class="kiosk-row-value" id="kiosk-lamp-result">—</span></div>
+            <div class="kiosk-row"><span class="kiosk-row-label">Pairing</span><span class="kiosk-row-value" id="kiosk-lamp-pairing">—</span></div>
+            <div class="kiosk-row"><span class="kiosk-row-label">Pi</span><span class="kiosk-row-value" id="kiosk-lamp-pi">—</span></div>
+        </div>
+    </section>
     <section id="kiosk-wardriving-view" aria-hidden="true" style="display:none;">
         <div class="kiosk-panel">
             <div class="kiosk-panel-title">Networks (session)</div>
@@ -10852,7 +10926,7 @@
     <!-- JavaScript -->
     <script src="/web/scripts/skyview.js?v=20260822-mobile-opacity"></script>
     <script src="/web/scripts/skyview_vr.js?v=20260822-rich-info-panel"></script>
-    <script src="/web/scripts/ragnar_modern.js?v=20261224-blehid-stage"></script>
+    <script src="/web/scripts/ragnar_modern.js?v=20261226-lamp-screen"></script>
 
 
 

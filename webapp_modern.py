@@ -477,13 +477,102 @@ def lamp_status():
             timezone.utc).isoformat()
     except Exception:
         pass
+    container_status = None
+    restarts = None
+    try:
+        out = subprocess.run(
+            ['docker', 'inspect', '-f', '{{.State.Status}} {{.RestartCount}}',
+             'matter-lamp'], capture_output=True, text=True, timeout=5)
+        parts = out.stdout.split()
+        if len(parts) == 2:
+            container_status, restarts = parts[0], int(parts[1])
+    except Exception:
+        pass
+    # Cheap Bluetooth check: is something holding a connection to the lamp?
+    # Connected=yes with no recent command usually means the Magic Lantern
+    # phone app is holding it and Alexa commands will fail to find it.
+    bt_connected = None
+    try:
+        out = subprocess.run(['bluetoothctl', 'info', 'BE:28:0C:00:9A:CF'],
+                             capture_output=True, text=True, timeout=5)
+        for line in out.stdout.splitlines():
+            if line.strip().startswith('Connected:'):
+                bt_connected = line.strip().endswith('yes')
+    except Exception:
+        pass
+    pi_temp_c = None
+    try:
+        with open('/sys/class/thermal/thermal_zone0/temp') as f:
+            pi_temp_c = round(int(f.read().strip()) / 1000.0, 1)
+    except Exception:
+        pass
+    load = None
+    try:
+        load = [round(x, 2) for x in os.getloadavg()]
+    except Exception:
+        pass
     return jsonify({
         'running': running,
+        'container_status': container_status,
+        'restarts': restarts,
         'udp_5541_listening': udp_listening,
         'last_command': last_command,
         'last_result': last_result,
         'data_mtime': data_mtime,
+        'bt_connected': bt_connected,
+        'pi_temp_c': pi_temp_c,
+        'load': load,
     })
+
+
+# Allowlisted lamp commands for the Lamp screen. Values are fixed argument
+# lists for ble_cmd.py inside the container; request input only picks a key,
+# never reaches a shell.
+_LAMP_COMMANDS = {
+    'on': ['on'],
+    'off': ['off'],
+    'warm': ['rgb', '255', '165', '70'],
+    'red': ['rgb', '255', '0', '0'],
+    'green': ['rgb', '0', '255', '0'],
+    'blue': ['rgb', '0', '80', '255'],
+    'cyan': ['rgb', '0', '255', '255'],
+    'magenta': ['rgb', '255', '0', '255'],
+    'purple': ['rgb', '124', '0', '255'],
+    'dim': ['level', '25'],
+    'bright': ['level', '100'],
+}
+_lamp_cmd_lock = threading.Lock()
+
+
+@app.route('/api/lamp/command', methods=['POST'])
+def lamp_command():
+    payload = request.get_json(silent=True) or {}
+    name = payload.get('command')
+    args = _LAMP_COMMANDS.get(name)
+    if args is None:
+        return jsonify({'ok': False, 'error': 'unknown command'}), 400
+    if not _lamp_running():
+        return jsonify({'ok': False,
+                        'error': 'matter-lamp container not running'}), 503
+    # One BLE connection at a time; serialize and fail fast if busy.
+    if not _lamp_cmd_lock.acquire(blocking=False):
+        return jsonify({'ok': False, 'error': 'lamp busy, try again'}), 409
+    try:
+        out = subprocess.run(
+            ['docker', 'exec', 'matter-lamp', '/app/.venv/bin/python',
+             'ble/ble_cmd.py', 'MELK-OA21'] + args,
+            capture_output=True, text=True, timeout=25)
+        ok = out.returncode == 0
+        detail = (out.stdout or out.stderr or '').strip()[-200:]
+        return jsonify({'ok': ok, 'command': name, 'detail': detail}), \
+            (200 if ok else 502)
+    except subprocess.TimeoutExpired:
+        return jsonify({'ok': False, 'command': name,
+                        'error': 'lamp did not answer in time'}), 504
+    except Exception as e:
+        return jsonify({'ok': False, 'command': name, 'error': str(e)}), 500
+    finally:
+        _lamp_cmd_lock.release()
 
 
 @app.route('/api/ble/toggle', methods=['POST'])
