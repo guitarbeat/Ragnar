@@ -2300,6 +2300,24 @@ def _greeting(now=None):
     return "Winding down, Aaron"
 
 
+def _header_is_greeting(now=None):
+    """Greeting slot: first 25 s of every other minute, identity otherwise.
+
+    Aaron 2026-12-26: greeting sometimes takes the place of the name,
+    never stacked with it. Minority of the time, so the name stays home.
+    """
+    return int((now or _local_now()).timestamp()) % 120 < 25
+
+
+def _dashboard_header(disp, now=None):
+    """(text, is_greeting) for the single Dashboard header slot."""
+    if _header_is_greeting(now):
+        return _greeting(now), True
+    cfg = getattr(disp.shared_data, "config", None) or {}
+    full = " ".join(str(cfg.get("mesh_viking_name") or "").split()).upper()
+    return (full if (cfg.get("mesh_enabled") and full) else _title(disp)), False
+
+
 def _warm_bg(image, draw, W, H, accent=None):
     """Night-glass background: vertical plum gradient, a soft ember glow
     near the top, and a sparse deterministic ember/star field. Cheap,
@@ -2440,24 +2458,17 @@ def _vikingc_short_name(disp):
 
 
 def _vikingc_footer(disp, draw, W, H, page_idx, hdr, net):
-    """Network/System footer: FREYDIS left, dots centre, Wi-Fi bars + battery right."""
+    """Footer: dots centre, lamp pill on Lamp page only, battery if present.
+
+    No Wi-Fi bars: SSID already lives on Dashboard and Network, and Aaron
+    wants fewer always-visible elements (2026-12-26)."""
     hdr = hdr or {}
     net = net or {}
     if page_idx == 3:
         _draw_lamp_pill(disp, draw, 8, 462, rgb=True)
         _vikingc_dots(draw, 168, 462, page_idx, len(PAGES), hint=False)
     else:
-        _vikingc_dots(draw, 120, 462, page_idx, len(PAGES), hint=False)
-    ssid = hdr.get("ssid") or net.get("ssid") or ""
-    lvl = wifi_level(hdr.get("dbm"))
-    if lvl is None and ssid:
-        lvl = 2
-    x = 222
-    for i in range(4):
-        bh = 4 + i * 3
-        bx = x + i * 4
-        on = lvl is not None and i < lvl
-        draw.rectangle((bx, 468 - bh, bx + 2, 468), fill=_c(disp, draw, "good") if on else (55, 62, 74))
+        _vikingc_dots(draw, 160, 462, page_idx, len(PAGES), hint=False)
     pct = hdr.get("battery_pct")
     if pct is None:
         return
@@ -2664,16 +2675,16 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
     hdr, net = _hdr(facts_cache), _net(facts_cache)
     _warm_bg(image, draw, W, H)
 
-    # 1. Gold name + compact status strip.
-    cfg = getattr(sd, "config", None) or {}
-    full = " ".join(str(cfg.get("mesh_viking_name") or "").split()).upper()
-    hero_name = full if (cfg.get("mesh_enabled") and full) else _title(disp)
-    name_font = _font(disp, "Viking.TTF", 20, fallback="Arial.ttf")
-    for sz in range(19, 11, -1):
+    # 1. One header slot: name, or greeting in its place sometimes.
+    hero_name, is_greeting = _dashboard_header(disp)
+    fam, start_sz = ("ArialB.TTF", 19) if is_greeting else ("Viking.TTF", 20)
+    name_font = _font(disp, fam, start_sz, fallback="Arial.ttf")
+    for sz in range(start_sz - 1, 11, -1):
         if name_font.getlength(hero_name) <= W - 2 * 40:
             break
-        name_font = _font(disp, "Viking.TTF", sz, fallback="Arial.ttf")
-    draw.text((W / 2, 10), hero_name, font=name_font, fill=VIKINGC_GOLD, anchor="mt")
+        name_font = _font(disp, fam, sz, fallback="Arial.ttf")
+    draw.text((W / 2, 10), hero_name, font=name_font,
+              fill=VIKINGC_GOLD_DIM if is_greeting else VIKINGC_GOLD, anchor="mt")
     _rrect(draw, (14, 42, W - 14, 70), 9, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     label, tint = describe_status_chip(_status(sd))
     state_color = _c(disp, draw, tint)
@@ -2708,11 +2719,9 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
     if ssid and mode_left - sx > 20:
         draw.text((sx, 56), clip_text(ssid_f, ssid, mode_left - sx), font=ssid_f, fill=VIKINGC_DIM, anchor="lm")
 
-    # 2. Greeting, then speech bubble, tail down at Freydis.
-    draw.text((W / 2, 96), _greeting(),
-              font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
-              fill=VIKINGC_GOLD_DIM, anchor="mm")
-    _vikingc_bubble(disp, draw, (14, 106, W - 14, 182), W // 2)
+    # 2. Speech bubble, tail down at Freydis. No greeting line here:
+    # it rotates into the header slot above instead of always showing.
+    _vikingc_bubble(disp, draw, (14, 100, W - 14, 182), W // 2)
 
     # 3. Freydis centred, six gold-outlined stat badges.
     _halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -2813,9 +2822,6 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
     _rrect(draw, (10, 98, W - 10, 172), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
     draw.text((20, 108), "OPEN THE DASHBOARD", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
-    stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    draw.text((W - 20, 108), stamp, font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
-              fill=VIKINGC_DIM, anchor="rt")
     ip = facts.get("lan_ip") or ""
     url = f"http://{ip}:8000" if ip else "no network"
     uf = _font(disp, "ArialB.TTF", 17, fallback="Arial.ttf")
@@ -2894,8 +2900,7 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
               fill=VIKINGC_GOLD, anchor="mt")
     _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     ip = net.get("lan_ip") or facts.get("lan_ip") or ""
-    stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    sub = f"{ip}:8000  •  {stamp}" if ip else f"no network  •  {stamp}"
+    sub = f"{ip}:8000" if ip else "no network"
     draw.text((W / 2, 55), sub, font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
               fill=_c(disp, draw, "b5") if ip else VIKINGC_DIM, anchor="mm")
 
@@ -3478,9 +3483,8 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
     if W < H and rgb:
         draw.text((W / 2, 10), "LAMP", font=_font(disp, "Viking.TTF", 20, fallback="Arial.ttf"),
                   fill=VIKINGC_GOLD, anchor="mt")
-        stamp = _local_now().strftime("%I:%M %p").lstrip("0")
         _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        draw.text((W / 2, 55), f"Corner Lamp  -  {stamp}",
+        draw.text((W / 2, 55), "Corner Lamp",
                   font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
                   fill=VIKINGC_INK, anchor="mm")
         # Hero: state + inferred color swatch
@@ -3649,6 +3653,7 @@ def paint_key(disp, page, W, H, facts_cache=None):
     disk_r = int((sysf.get("disk_used") or 0) // (256 * 1024 * 1024))
     return (
         page, int(W), int(H), tiles, deltas, prog_r, status, manual, says, minute,
+        _header_is_greeting(now) if page == PAGE_DASHBOARD else None,
         hdr.get("ssid") or "", hdr.get("dbm"), hdr.get("battery_pct"), hdr.get("charging"),
         net.get("lan_ip") or "", net.get("tailscale_ip") or "", net.get("gateway") or "",
         tuple(net.get("dns") or ()),
