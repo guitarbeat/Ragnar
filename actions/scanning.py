@@ -1472,8 +1472,8 @@ class NetworkScanner:
                             'Alive': alive,
                             'Ports': set(ports) if ports else set(),
                             'Failed_Pings': failed_pings,
-                            'Deep_Scanned': "",  # TODO: Add to database schema
-                            'Deep_Scan_Ports': "",  # TODO: Add to database schema
+                            'Deep_Scanned': host.get('deep_scanned', 0) or host.get('Deep_Scanned', ""),
+                            'Deep_Scan_Ports': host.get('deep_scan_ports', '') or host.get('Deep_Scan_Ports', ""),
                             # Preserve action module statuses
                             'Scanner': host.get('scanner_status', ''),
                             'Network Profile': host.get('network_profile', ''),
@@ -2907,6 +2907,8 @@ class NetworkScanner:
                             hostname=hostname if hostname else host.get('hostname', ''),
                             ports=ports_str,
                             vulnerabilities=vuln_summary if vuln_summary else host.get('vulnerabilities', ''),
+                            deep_scanned=1,
+                            deep_scan_ports=','.join(sorted([str(p) for p in open_ports], key=lambda x: int(x) if x.isdigit() else 0)),
                             notes=f"Deep scan: {len(open_ports)} ports, {len(vulnerabilities)} vulns found on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
                         )
                     
@@ -2924,6 +2926,8 @@ class NetworkScanner:
                             ip=ip,
                             hostname=hostname if hostname else '',
                             ports=','.join(sorted_ports),
+                            deep_scanned=1,
+                            deep_scan_ports=','.join(sorted_ports),
                             notes=f"Deep scan: {len(open_ports)} ports found on {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
                         )
                     
