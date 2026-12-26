@@ -2785,11 +2785,19 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
         draw.text((cx, 430), lab, font=_font(disp, "ArialB.TTF", 12, fallback="Arial.ttf"),
                   fill=VIKINGC_INK, anchor="mm")
 
-    # 5. Centred page dots, clock right (stale-frame detector). Lamp pill lives on Lamp page only.
+    # 5. Page dots left, clock in its own pill right (stale-frame detector).
+    # Pill ends at W-40 so it clears the bottom-right corner knot ornament
+    # (inset 4, size 30, so it starts at x=W-34), which used to sit on the PM.
+    # Lamp pill lives on Lamp page only.
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    draw.text((W - 10, 462), stamp, font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"),
-              fill=VIKINGC_INK, anchor="rm")
-    _vikingc_dots(draw, 140, 462, 0, len(PAGES))
+    clock_f = _font(disp, "ArialB.TTF", 13, fallback="Arial.ttf")
+    pill_right = W - 40
+    pill_left = int(pill_right - clock_f.getlength(stamp) - 20)
+    _rrect(draw, (pill_left, 449, pill_right, 475), 13,
+           fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+    draw.text(((pill_left + pill_right) / 2, 462), stamp, font=clock_f,
+              fill=VIKINGC_INK, anchor="mm")
+    _vikingc_dots(draw, 128, 462, 0, len(PAGES))
     _vikingc_ornaments(disp, image, W, H)
 
 
