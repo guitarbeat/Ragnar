@@ -23,6 +23,8 @@ import logging
 import threading
 import time
 import math
+import mimetypes
+import stat as _stat
 import subprocess
 import re
 import io
@@ -40,6 +42,7 @@ from contextlib import contextmanager
 from email.utils import format_datetime
 from flask import Flask, render_template, jsonify, request, send_from_directory, send_file, Response, make_response, g, session, redirect
 from flask_socketio import SocketIO, emit, disconnect
+from werkzeug.utils import safe_join
 try:
     from flask_cors import CORS  # type: ignore
     flask_cors_available = True
@@ -50,15 +53,11 @@ try:
     psutil_available = True
 except ImportError:
     psutil_available = False
-try:
-    import pandas as pd
-    pandas_available = True
-except ImportError:
-    pandas_available = False
 from init_shared import shared_data
 import git_updater
 import os_updates
 import distro_cve
+import lazy_libs
 from ups_hat import battery_source
 import cyd_node
 import cyd_serial_bridge
@@ -9037,8 +9036,7 @@ def _kiosk_failure_detail(max_chars: int = 400) -> str:
     except Exception:
         pass
     try:
-        with open('/var/log/ragnar/kiosk-wrapper.log', 'r', errors='replace') as fh:
-            tail = fh.readlines()[-40:]
+        tail = _tail_lines('/var/log/ragnar/kiosk-wrapper.log', 40)
         candidates += [l.strip() for l in tail
                        if 'ERROR' in l or 'WARN' in l or '(EE)' in l]
     except OSError:
@@ -9658,20 +9656,11 @@ def sync_vulnerability_count():
 
             if os.path.exists(vuln_summary_file):
                 try:
-                    if pandas_available:
-                        df = pd.read_csv(vuln_summary_file)
-                        if not df.empty:
-                            for _, row in df.iterrows():
-                                vulnerabilities = safe_str(row.get('Vulnerabilities')).strip()
-                                if vulnerabilities and vulnerabilities.lower() not in {'none', 'nan', 'na', '0'}:
-                                    record_host(row.get('IP') or row.get('Hostname'))
-                    else:
-                        with open(vuln_summary_file, 'r', encoding='utf-8', errors='ignore') as summary_file:
-                            reader = csv.DictReader(summary_file)
-                            for row in reader:
-                                vulnerabilities = (row.get('Vulnerabilities') or '').strip()
-                                if vulnerabilities and vulnerabilities.lower() not in {'none', 'nan', 'na', '0'}:
-                                    record_host(row.get('IP') or row.get('Hostname'))
+                    with open(vuln_summary_file, 'r', encoding='utf-8', errors='ignore') as summary_file:
+                        for row in csv.DictReader(summary_file):
+                            vulnerabilities = (row.get('Vulnerabilities') or '').strip()
+                            if vulnerabilities and vulnerabilities.lower() not in {'none', 'nan', 'na', '0'}:
+                                record_host(row.get('IP') or row.get('Hostname'))
                 except Exception as e:
                     logger.debug(f"Could not parse vulnerability summary for host count: {e}")
 
@@ -10114,7 +10103,6 @@ def sync_all_counts():
                 logger.info(f"SYNC: Updated scanned networks count: {scanned_networks}")
             except Exception as e:
                 logger.error(f"SYNC: Could not update scanned networks count: {e}")
-                import traceback
                 logger.error(f"SYNC: Scanned networks error traceback: {traceback.format_exc()}")
                 if not hasattr(shared_data, 'scanned_networks_count'):
                     shared_data.scanned_networks_count = 0
@@ -11385,18 +11373,55 @@ def _no_store(resp):
     return resp
 
 
+_GZIP_TYPES = ('.html', '.js', '.css', '.svg', '.json')
+_gzip_cache = {}          # path -> (mtime_ns, size, compressed bytes)
+_gzip_cache_lock = threading.Lock()
+
+
+def _send_web(filename):
+    """Send a file from web/, compressed once and kept while it is unchanged.
+
+    The dashboard's own files are about 4.6 MB, and 1 MB compressed.
+    """
+    path = safe_join(app.root_path, 'web', filename)
+    wants_gzip = ('gzip' in (request.headers.get('Accept-Encoding') or '').lower()
+                  and 'Range' not in request.headers)
+    if not (wants_gzip and path and path.endswith(_GZIP_TYPES)):
+        return make_response(send_from_directory('web', filename))
+    try:
+        st = os.stat(path)
+        if not _stat.S_ISREG(st.st_mode) or st.st_size < 1024:
+            return make_response(send_from_directory('web', filename))
+        with _gzip_cache_lock:
+            hit = _gzip_cache.get(path)
+            if not hit or hit[:2] != (st.st_mtime_ns, st.st_size):
+                with open(path, 'rb') as fh:
+                    hit = (st.st_mtime_ns, st.st_size, gzip.compress(fh.read(), 6))
+                _gzip_cache[path] = hit
+    except OSError:
+        return make_response(send_from_directory('web', filename))
+    mimetype = mimetypes.guess_type(path)[0] or 'application/octet-stream'
+    resp = Response(hit[2], mimetype=mimetype)
+    resp.headers['Content-Encoding'] = 'gzip'
+    resp.headers['Vary'] = 'Accept-Encoding'
+    resp.headers['Cache-Control'] = 'no-cache'
+    resp.last_modified = st.st_mtime
+    resp.set_etag(f'{st.st_mtime_ns:x}-{st.st_size:x}-gz')
+    return resp.make_conditional(request)
+
+
 @app.route('/')
 def index():
     """Serve the main dashboard page or captive portal for AP clients"""
     if is_ap_client_request():
         # KEY1 wardriving AP: land straight on the minimal wardriving page.
         if getattr(shared_data, 'wardrive_ap_active', False):
-            return _no_store(make_response(send_from_directory('web', 'wardrive_mobile.html')))
+            return _no_store(_send_web('wardrive_mobile.html'))
         # Serve captive portal for AP clients
-        return _no_store(make_response(send_from_directory('web', 'captive_portal.html')))
+        return _no_store(_send_web('captive_portal.html'))
     else:
         # Serve main dashboard for regular users
-        return _no_store(make_response(send_from_directory('web', 'index_modern.html')))
+        return _no_store(_send_web('index_modern.html'))
 
 
 # Minimal wardriving-only page (served by the KEY1 phone-access AP)
@@ -11609,7 +11634,7 @@ def captive_portal_detection():
 @app.route('/<path:filename>')
 def serve_static(filename):
     """Serve static files from web directory"""
-    resp = make_response(send_from_directory('web', filename))
+    resp = _send_web(filename)
     # Keep the manifest and top-level HTML fresh so rebrands (title/PWA name)
     # aren't pinned by a stale browser or installed-PWA cache.
     if filename == 'manifest.json' or filename.endswith('.html'):
@@ -15152,6 +15177,29 @@ def clear_vulnerability_intel():
             return jsonify({'error': str(e)}), 500
 
 
+def _tail_lines(path, count, max_bytes=1024 * 1024):
+    """The last ``count`` lines of a file, reading only the end of it.
+
+    The console polls every few seconds and used to read every log whole for
+    its last ten lines: a 281 MB nmap.log took 420 MB and 5 s per request.
+    """
+    if count <= 0:
+        return []
+    with open(path, 'rb') as fh:
+        pos = fh.seek(0, os.SEEK_END)
+        stop = max(0, pos - max_bytes)
+        data = b''
+        while pos > stop and data.count(b'\n') <= count:
+            step = min(8192, pos - stop)
+            pos -= step
+            fh.seek(pos)
+            data = fh.read(step) + data
+    lines = data.split(b'\n')
+    if lines and not lines[-1]:
+        lines.pop()                 # the file ends with a newline
+    return [line.decode('utf-8', 'ignore') for line in lines[-count:]]
+
+
 @app.route('/api/logs')
 def get_logs():
     """Get recent logs - prioritizing orchestrator.py output"""
@@ -15165,29 +15213,20 @@ def get_logs():
         # 1. PRIORITY: Get orchestrator.py logs (main scanning activity)
         orchestrator_log = os.path.join(shared_data.logsdir, 'orchestrator.py.log')
         if os.path.exists(orchestrator_log):
-            with open(orchestrator_log, 'r', encoding='utf-8', errors='ignore') as f:
-                lines = f.readlines()
-                # Get last 100 lines of orchestrator logs
-                orch_logs = [line.strip() for line in lines[-20:] if line.strip()]
-                all_logs.extend(orch_logs)
+            orch_logs = [line.strip() for line in _tail_lines(orchestrator_log, 20) if line.strip()]
+            all_logs.extend(orch_logs)
         
         # 2. Get scanning.py logs (network scanning details)
         scanning_log = os.path.join(shared_data.logsdir, 'scanning.py.log')
         if os.path.exists(scanning_log):
-            with open(scanning_log, 'r', encoding='utf-8', errors='ignore') as f:
-                lines = f.readlines()
-                # Get last 50 lines of scanning logs
-                scan_logs = [line.strip() for line in lines[-10:] if line.strip()]
-                all_logs.extend(scan_logs)
+            scan_logs = [line.strip() for line in _tail_lines(scanning_log, 10) if line.strip()]
+            all_logs.extend(scan_logs)
         
         # 3. Get nmap_vuln_scanner.py logs (vulnerability scanning)
         vuln_scanner_log = os.path.join(shared_data.logsdir, 'nmap_vuln_scanner.py.log')
         if os.path.exists(vuln_scanner_log):
-            with open(vuln_scanner_log, 'r', encoding='utf-8', errors='ignore') as f:
-                lines = f.readlines()
-                # Get last 50 lines of vuln scanner logs
-                vuln_logs = [line.strip() for line in lines[-10:] if line.strip()]
-                all_logs.extend(vuln_logs)
+            vuln_logs = [line.strip() for line in _tail_lines(vuln_scanner_log, 10) if line.strip()]
+            all_logs.extend(vuln_logs)
         
         # 2. Get Ragnar main activity logs from data/logs directory
         logs_dir = shared_data.logsdir
@@ -15211,10 +15250,8 @@ def get_logs():
                         mod_time = os.path.getmtime(log_path)
                         # Only show logs from last 24 hours
                         if time.time() - mod_time < 86400:  # 24 hours
-                            with open(log_path, 'r', encoding='utf-8', errors='ignore') as f:
-                                lines = f.readlines()
-                                recent_lines = [line.strip() for line in lines[-10:] if line.strip()]
-                                all_logs.extend(recent_lines)
+                            recent_lines = [line.strip() for line in _tail_lines(log_path, 10) if line.strip()]
+                            all_logs.extend(recent_lines)
                     except Exception as e:
                         # Skip files that can't be read
                         continue
@@ -15831,9 +15868,7 @@ def get_verbose_debug_logs():
         try:
             log_file = shared_data.webconsolelog if hasattr(shared_data, 'webconsolelog') else None
             if log_file and os.path.exists(log_file):
-                with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
-                    recent_lines = f.readlines()[-20:]  # Last 20 log lines
-                    debug_info['recent_logs'] = recent_lines
+                debug_info['recent_logs'] = _tail_lines(log_file, 20)
         except Exception as e:
             debug_info['errors_and_warnings'].append(f"Error reading recent logs: {str(e)}")
         
@@ -27126,12 +27161,10 @@ def get_recent_logs():
         # 1. Get web console logs (filtered for security content)
         log_file = shared_data.webconsolelog
         if os.path.exists(log_file):
-            with open(log_file, 'r', encoding='utf-8', errors='ignore') as f:
-                lines = f.readlines()
-                web_logs = [line.strip() for line in lines[-10:] if line.strip()]
-                # Filter for security-relevant logs only
-                filtered_web_logs = [log for log in web_logs if should_include_realtime_log(log)]
-                logs.extend([f"[WEB] {log}" for log in filtered_web_logs[-10:]])  # Last 10 relevant logs
+            web_logs = [line.strip() for line in _tail_lines(log_file, 10) if line.strip()]
+            # Filter for security-relevant logs only
+            filtered_web_logs = [log for log in web_logs if should_include_realtime_log(log)]
+            logs.extend([f"[WEB] {log}" for log in filtered_web_logs[-10:]])  # Last 10 relevant logs
         
         # 2. Add recent activity summary (only if security-related)
         current_time = datetime.now().strftime("%H:%M:%S")
@@ -35096,6 +35129,11 @@ def run_server(host='0.0.0.0', port=8000, ssl_cert=None, ssl_key=None, https_por
         socketio.start_background_task(_deferred_sync)
 
         # Start background status broadcaster
+        # Boards with memory to spare load scapy/pandas now, so the first tool
+        # that needs them is not slow; a Pi Zero 2 W loads them on demand.
+        if os.environ.get("RAGNAR_WARM_UP") == "1":
+            lazy_libs.warm_up()
+
         socketio.start_background_task(broadcast_status_updates)
         socketio.start_background_task(background_sync_loop)
         socketio.start_background_task(background_arp_scan_loop)

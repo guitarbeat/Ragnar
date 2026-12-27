@@ -4247,13 +4247,13 @@ class Display:
             # Title — mesh Viking name (abbreviated) or default RAGNAR, fit to
             # the ring width so a longer name shrinks instead of overrunning.
             title = self._unit_display_title()
-            font_title = self._fit_font('Viking.TTF', font_title, title, SIZE - 2 * RING_W - 8)
+            fitted_title = self._fit_font('Viking.TTF', font_title, title, SIZE - 2 * RING_W - 8)
             try:
-                tb = font_title.getbbox(title)
+                tb = fitted_title.getbbox(title)
                 tx = (SIZE - (tb[2] - tb[0])) // 2
             except Exception:
                 tx = 80
-            draw.text((tx, 8), title, font=font_title, fill=C_WHITE)
+            draw.text((tx, 8), title, font=fitted_title, fill=C_WHITE)
 
             # Mascot sprite
             if mascot_rgba is not None:

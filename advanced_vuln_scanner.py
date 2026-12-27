@@ -2082,8 +2082,7 @@ class AdvancedVulnScanner:
                     # Update findings count from output file
                     if os.path.exists(output_path):
                         with open(output_path, 'r') as f:
-                            lines = f.readlines()
-                            progress.findings_count = len(lines)
+                            progress.findings_count = sum(1 for _ in f)
             finally:
                 errf.close()
                 self._session_leader_pids.discard(process.pid)
@@ -2335,6 +2334,7 @@ class AdvancedVulnScanner:
         """Parse Nikto plain text output as fallback"""
         try:
             lines = text.split('\n')
+            port = None   # from the "+ Target Port: 80" header, when present
             for line in lines:
                 line = line.strip()
                 # Nikto text format: + /path: Description
@@ -2344,8 +2344,14 @@ class AdvancedVulnScanner:
                         uri = parts[0].strip()
                         msg = parts[1].strip()
                         
-                        # Skip info lines
-                        if any(skip in msg.lower() for skip in ['target ip:', 'target hostname:', 'target port:', 'start time:', 'end time:', 'host(s) tested']):
+                        if uri.lower() == 'target port' and msg.isdigit():
+                            port = int(msg)
+                            continue
+
+                        # Skip the scan-header lines ("+ Target IP: 10.0.0.5").
+                        # Matched on the whole line: the label sits before the
+                        # colon, so it is never part of msg.
+                        if any(skip in line.lower() for skip in ['target ip:', 'target hostname:', 'target port:', 'start time:', 'end time:', 'host(s) tested']):
                             continue
                         
                         severity = VulnSeverity.INFO
@@ -2361,6 +2367,7 @@ class AdvancedVulnScanner:
                             finding_id=f"{scan_id}-nikto-{len(self.scan_results.get(scan_id, []))+1:04d}",
                             scanner='nikto',
                             host=target,
+                            port=port,
                             severity=severity,
                             title=f"{uri}: {msg[:60]}",
                             description=msg,

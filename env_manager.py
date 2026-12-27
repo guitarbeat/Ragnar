@@ -51,9 +51,16 @@ class EnvManager:
 
     def _write_env_dict(self, env):
         """Persist a full dict back to the .env file."""
-        with open(self.env_file_path, 'w') as f:
-            for key, value in env.items():
-                f.write(f'{key}={value}\n')
+        fd = os.open(self.env_file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, 'w') as f:
+                fd = None
+                for key, value in env.items():
+                    f.write(f'{key}={value}\n')
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def get_env_key(self, key):
         """Return the value of *key* from os.environ or the .env file."""
@@ -107,15 +114,12 @@ class EnvManager:
 
     def save_token(self, token):
         """
-        Saves the token to the .env file. This will create or overwrite the file.
+        Saves the token to the .env file, keeping the other keys stored there
+        (Pushover, Slack). Also sets it in this process's environment.
         """
         try:
-            with open(self.env_file_path, 'w') as f:
-                f.write(f'RAGNAR_OPENAI_API_KEY={token}\n')
-            
-            # Also set it in the current running process's environment for immediate use
-            os.environ['RAGNAR_OPENAI_API_KEY'] = token
-            
+            self.set_env_key('RAGNAR_OPENAI_API_KEY', token)
+
             logger.info(f"Token saved to {self.env_file_path}")
             return {"success": True, "message": "✓ API token saved. Please restart the Ragnar service to apply the changes."}
         except Exception as e:

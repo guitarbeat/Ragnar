@@ -17,6 +17,7 @@
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import sys
 try:
     from rich.console import Console
     from rich.logging import RichHandler
@@ -50,7 +51,10 @@ class Logger:
 
         vertical_filter = VerticalFilter()
 
-        if _HAS_RICH:
+        # Colour only for a person at a terminal. As a service the output goes to
+        # the journal, where Rich cost ~2.6 ms a line (plain: ~0.01) and wrapped
+        # every message at 80 columns.
+        if _HAS_RICH and sys.stdout is not None and sys.stdout.isatty():
             # Define custom log level styles
             custom_theme = Theme({
                 "debug": "yellow",
@@ -66,8 +70,8 @@ class Logger:
             # Create console handler with rich and set level
             console_handler = RichHandler(console=console, show_time=False, show_level=False, show_path=False, log_time_format="%Y-%m-%d %H:%M:%S")
         else:
-            # Fallback to plain StreamHandler when rich is not available (e.g. Pager)
-            console_handler = logging.StreamHandler()
+            # Same stream Rich writes to; stderr when rich is missing (e.g. Pager)
+            console_handler = logging.StreamHandler(sys.stdout if _HAS_RICH else None)
 
         console_handler.setLevel(level)
         console_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
@@ -84,8 +88,10 @@ class Logger:
             os.makedirs(self.LOGS_DIR, exist_ok=True)
             log_file_path = os.path.join(self.LOGS_DIR, f"{name}.log")
 
-            # Create file handler and set level
-            file_handler = RotatingFileHandler(log_file_path, maxBytes=5*1024*1024, backupCount=2)
+            try:
+                file_handler = RotatingFileHandler(log_file_path, maxBytes=5*1024*1024, backupCount=2)
+            except OSError:
+                return  # root-owned log from service; console logging still works
             file_handler.setLevel(level)
             file_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
             file_handler.setFormatter(file_formatter)
@@ -101,23 +107,28 @@ class Logger:
         for handler in self.logger.handlers:
             handler.setLevel(level)
     
-    def debug(self, message):
-        self.logger.debug(message)
+    # Each method takes the standard logging arguments too: lazy %-style
+    # args (logger.error("render error: %s", exc)) and keywords such as
+    # exc_info=True. With a bare (self, message) signature those calls raised
+    # TypeError, and most sit in except blocks, so the TypeError escaped the
+    # handler and ended the loop it was guarding.
+    def debug(self, message, *args, **kwargs):
+        self.logger.debug(message, *args, **kwargs)
     
-    def info(self, message):
-        self.logger.info(message)
+    def info(self, message, *args, **kwargs):
+        self.logger.info(message, *args, **kwargs)
     
-    def warning(self, message):
-        self.logger.warning(message)
+    def warning(self, message, *args, **kwargs):
+        self.logger.warning(message, *args, **kwargs)
     
-    def error(self, message):
-        self.logger.error(message)
+    def error(self, message, *args, **kwargs):
+        self.logger.error(message, *args, **kwargs)
     
-    def critical(self, message):
-        self.logger.critical(message)
+    def critical(self, message, *args, **kwargs):
+        self.logger.critical(message, *args, **kwargs)
     
-    def success(self, message):
-        self.logger.success('\n' + message) # Add newline for better readability
+    def success(self, message, *args, **kwargs):
+        self.logger.success('\n' + str(message), *args, **kwargs) # Add newline for better readability
     
     def disable_logging(self):
         logging.disable(logging.CRITICAL)

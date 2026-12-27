@@ -26,6 +26,7 @@
 #
 # CSV is not the primary store; Network Intelligence + DB are authoritative.
 
+import contextlib
 import os
 import sys
 
@@ -734,48 +735,50 @@ class NmapVulnScanner:
                 logger.debug("Network intelligence not available, skipping vulnerability feed")
                 return
             
-            for port_str, vulnerabilities in port_vulnerabilities.items():
-                if not vulnerabilities:
-                    continue
-
-                service = port_services.get(port_str, "unknown")
-
-                for vulnerability in vulnerabilities:
-                    # FILTER: Only add real vulnerabilities with identifiers
-                    # Skip generic/empty vulnerability entries
-                    if not any(keyword in vulnerability for keyword in ["CVE-", "EXPLOIT", "VULNERABLE", 
-                                                                         "PACKETSTORM:", "1337DAY", "SSV:", 
-                                                                         "CNVD-", "SNYK:"]):
-                        logger.debug(f"Skipping non-specific vulnerability entry: {vulnerability[:50]}...")
-                        continue
-                    
-                    severity, normalized_text = self.determine_severity(vulnerability)
-                    
-                    # Additional filter: normalized_text must not be empty and should have substance
-                    if not normalized_text or len(normalized_text.strip()) < 5:
-                        logger.debug(f"Skipping empty or too short vulnerability: {normalized_text}")
+            # One save per host, not one per finding.
+            with self.shared_data.network_intelligence.batch():
+                for port_str, vulnerabilities in port_vulnerabilities.items():
+                    if not vulnerabilities:
                         continue
 
-                    try:
-                        details = {
-                            'raw_output': vulnerability,
-                            'service': service or "unknown",
-                            'port': int(port_str),
-                        }
-                        distro_tag = distro_tags.get(port_str, {}).get(vulnerability)
-                        if distro_tag:
-                            details['distro'] = distro_tag
-                        self.shared_data.network_intelligence.add_vulnerability(
-                            host=ip,
-                            port=int(port_str),
-                            service=service or "unknown",
-                            vulnerability=normalized_text,
-                            severity=severity,
-                            details=details
-                        )
-                        logger.info(f"Added VERIFIED vulnerability: {ip}:{port_str} - {normalized_text}")
-                    except Exception as e:
-                        logger.warning(f"Failed to add vulnerability to network intelligence: {e}")
+                    service = port_services.get(port_str, "unknown")
+
+                    for vulnerability in vulnerabilities:
+                        # FILTER: Only add real vulnerabilities with identifiers
+                        # Skip generic/empty vulnerability entries
+                        if not any(keyword in vulnerability for keyword in ["CVE-", "EXPLOIT", "VULNERABLE", 
+                                                                             "PACKETSTORM:", "1337DAY", "SSV:", 
+                                                                             "CNVD-", "SNYK:"]):
+                            logger.debug(f"Skipping non-specific vulnerability entry: {vulnerability[:50]}...")
+                            continue
+                    
+                        severity, normalized_text = self.determine_severity(vulnerability)
+                    
+                        # Additional filter: normalized_text must not be empty and should have substance
+                        if not normalized_text or len(normalized_text.strip()) < 5:
+                            logger.debug(f"Skipping empty or too short vulnerability: {normalized_text}")
+                            continue
+
+                        try:
+                            details = {
+                                'raw_output': vulnerability,
+                                'service': service or "unknown",
+                                'port': int(port_str),
+                            }
+                            distro_tag = distro_tags.get(port_str, {}).get(vulnerability)
+                            if distro_tag:
+                                details['distro'] = distro_tag
+                            self.shared_data.network_intelligence.add_vulnerability(
+                                host=ip,
+                                port=int(port_str),
+                                service=service or "unknown",
+                                vulnerability=normalized_text,
+                                severity=severity,
+                                details=details
+                            )
+                            logger.info(f"Added VERIFIED vulnerability: {ip}:{port_str} - {normalized_text}")
+                        except Exception as e:
+                            logger.warning(f"Failed to add vulnerability to network intelligence: {e}")
 
         except Exception as e:
             logger.error(f"Error feeding vulnerabilities to network intelligence: {e}")
@@ -1021,424 +1024,426 @@ class NmapVulnScanner:
         if not correlated:
             return
         ni = getattr(self.shared_data, "network_intelligence", None)
-        for finding in correlated:
-            identifiers = finding.get("cve_ids") or (
-                [finding.get("template_id")] if finding.get("template_id") else [])
-            if ni:
-                port_val = finding.get("port", "")
-                port_int = int(port_val) if str(port_val).isdigit() else 0
-                for identifier in identifiers:
-                    if not identifier:
-                        continue
-                    try:
-                        ni.add_vulnerability(
-                            host=ip,
-                            port=port_int,
-                            service=finding.get("service", "unknown"),
-                            vulnerability=identifier,
-                            severity=finding.get("severity", "unknown"),
-                            details={
-                                "source": "nuclei",
-                                "template_id": finding.get("template_id", ""),
-                                "version": finding.get("version", ""),
-                                "name": finding.get("name", ""),
-                                "cvss": finding.get("cvss"),
-                            },
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug(f"nuclei feed to NI failed: {exc}")
+        batch = ni.batch() if ni and hasattr(ni, 'batch') else contextlib.nullcontext()
+        with batch:
+            for finding in correlated:
+                identifiers = finding.get("cve_ids") or (
+                    [finding.get("template_id")] if finding.get("template_id") else [])
+                if ni:
+                    port_val = finding.get("port", "")
+                    port_int = int(port_val) if str(port_val).isdigit() else 0
+                    for identifier in identifiers:
+                        if not identifier:
+                            continue
+                        try:
+                            ni.add_vulnerability(
+                                host=ip,
+                                port=port_int,
+                                service=finding.get("service", "unknown"),
+                                vulnerability=identifier,
+                                severity=finding.get("severity", "unknown"),
+                                details={
+                                    "source": "nuclei",
+                                    "template_id": finding.get("template_id", ""),
+                                    "version": finding.get("version", ""),
+                                    "name": finding.get("name", ""),
+                                    "cvss": finding.get("cvss"),
+                                },
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug(f"nuclei feed to NI failed: {exc}")
 
-        try:
-            if mac and mac.lower() not in ["unknown", "00:00:00:00:00:00", ""]:
-                entries = []
-                for finding in correlated:
-                    ids = ",".join(finding.get("cve_ids") or []) or \
-                        finding.get("template_id", "")
-                    if not ids:
-                        continue
-                    entries.append(
-                        f"{finding.get('port', '')}/{finding.get('service', '')} "
-                        f"[{finding.get('severity', '')}] (nuclei): {ids}")
-                summary = "; ".join(sorted(set(entries)))
-                if summary:
-                    self.db.upsert_host(mac=mac.lower().strip(), ip=ip,
-                                        vulnerabilities=summary)
-                    logger.info(
-                        f"✅ Nuclei: persisted {len(entries)} correlated "
-                        f"finding(s) for {mac} ({ip})")
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"nuclei DB persist failed for {ip}: {exc}")
+            try:
+                if mac and mac.lower() not in ["unknown", "00:00:00:00:00:00", ""]:
+                    entries = []
+                    for finding in correlated:
+                        ids = ",".join(finding.get("cve_ids") or []) or \
+                            finding.get("template_id", "")
+                        if not ids:
+                            continue
+                        entries.append(
+                            f"{finding.get('port', '')}/{finding.get('service', '')} "
+                            f"[{finding.get('severity', '')}] (nuclei): {ids}")
+                    summary = "; ".join(sorted(set(entries)))
+                    if summary:
+                        self.db.upsert_host(mac=mac.lower().strip(), ip=ip,
+                                            vulnerabilities=summary)
+                        logger.info(
+                            f"✅ Nuclei: persisted {len(entries)} correlated "
+                            f"finding(s) for {mac} ({ip})")
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"nuclei DB persist failed for {ip}: {exc}")
 
-    def _run_nuclei_second_stage(self, ip: str, hostname: str, mac: str,
-                                 nmap_output: str) -> List[Dict]:
-        """Guarded entry point called from scan_vulnerabilities. Returns the
-        correlated findings (empty on skip/missing binary) and never raises."""
-        try:
-            enabled = bool(self.shared_data.config.get("nuclei_stage_enabled", False))
-        except Exception:  # noqa: BLE001
-            enabled = False
-        if not enabled:
+        def _run_nuclei_second_stage(self, ip: str, hostname: str, mac: str,
+                                     nmap_output: str) -> List[Dict]:
+            """Guarded entry point called from scan_vulnerabilities. Returns the
+            correlated findings (empty on skip/missing binary) and never raises."""
+            try:
+                enabled = bool(self.shared_data.config.get("nuclei_stage_enabled", False))
+            except Exception:  # noqa: BLE001
+                enabled = False
+            if not enabled:
+                return []
+            try:
+                port_services = self.parse_service_versions(nmap_output)
+                correlated = self.run_nuclei_stage(ip, port_services)
+                self._feed_nuclei_findings(ip, hostname, mac, correlated)
+                return correlated
+            except NucleiNotAvailableError as exc:
+                logger.warning(f"Nuclei second stage skipped for {ip}: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                logger.error(f"Nuclei second stage error for {ip}: {exc}")
             return []
-        try:
-            port_services = self.parse_service_versions(nmap_output)
-            correlated = self.run_nuclei_stage(ip, port_services)
-            self._feed_nuclei_findings(ip, hostname, mac, correlated)
-            return correlated
-        except NucleiNotAvailableError as exc:
-            logger.warning(f"Nuclei second stage skipped for {ip}: {exc}")
-        except Exception as exc:  # noqa: BLE001
-            logger.error(f"Nuclei second stage error for {ip}: {exc}")
-        return []
 
-    def update_database_detailed_vulnerabilities(self, mac, ip, port_vulnerabilities, port_services):
-        """Persist detailed vulnerability information to SQLite database (SINGLE SOURCE OF TRUTH)"""
-        try:
-            # Build vulnerability summary
-            vulnerability_entries: List[str] = []
-            for port_str, vulnerabilities in port_vulnerabilities.items():
-                service = port_services.get(port_str, "unknown")
-                for vulnerability in vulnerabilities:
-                    _, normalized_text = self.determine_severity(vulnerability)
-                    vulnerability_entries.append(f"{port_str}/{service}: {normalized_text}")
+        def update_database_detailed_vulnerabilities(self, mac, ip, port_vulnerabilities, port_services):
+            """Persist detailed vulnerability information to SQLite database (SINGLE SOURCE OF TRUTH)"""
+            try:
+                # Build vulnerability summary
+                vulnerability_entries: List[str] = []
+                for port_str, vulnerabilities in port_vulnerabilities.items():
+                    service = port_services.get(port_str, "unknown")
+                    for vulnerability in vulnerabilities:
+                        _, normalized_text = self.determine_severity(vulnerability)
+                        vulnerability_entries.append(f"{port_str}/{service}: {normalized_text}")
 
-            if not vulnerability_entries:
-                logger.debug(f"No vulnerability entries to update for {ip}")
-                return
-
-            summary_text = "; ".join(sorted(set(vulnerability_entries)))
-            
-            # Update SQLite database (ONLY source of truth)
-            if mac and mac.lower() not in ['unknown', '00:00:00:00:00:00', '']:
-                _bl_on  = self.shared_data.config.get('blacklistcheck', True)
-                _mac_bl = self.shared_data.config.get('mac_scan_blacklist', [])
-                _ip_bl  = self.shared_data.config.get('ip_scan_blacklist', [])
-                if _bl_on and (mac.lower().strip() in _mac_bl or ip in _ip_bl):
-                    logger.debug(f"Skipping blacklisted host {ip} ({mac}) in vuln scanner")
+                if not vulnerability_entries:
+                    logger.debug(f"No vulnerability entries to update for {ip}")
                     return
-                try:
-                    # Merge ports
-                    all_ports = sorted(set(port_vulnerabilities.keys()), key=lambda x: int(x) if x.isdigit() else 0)
-                    ports_str = ','.join(all_ports)
 
-                    # Update host with vulnerability and port information
-                    self.db.upsert_host(
-                        mac=mac.lower().strip(),
-                        ip=ip,
-                        ports=ports_str,
-                        vulnerabilities=summary_text
-                    )
-                    logger.info(f"✅ Updated database with {len(vulnerability_entries)} vulnerabilities for {mac} ({ip})")
-                except Exception as db_error:
-                    logger.error(f"Failed to update database with vulnerabilities: {db_error}")
-            else:
-                logger.warning(f"Invalid MAC address for {ip}, cannot update database")
-
-        except Exception as e:
-            logger.error(f"Error updating database with detailed vulnerabilities for {ip}: {e}")
-
-    def save_results(self, mac_address, ip, scan_result):
-        """
-        Saves the detailed scan results to a file.
-        """
-        try:
-            sanitized_mac_address = mac_address.replace(":", "")
-            result_dir = self.shared_data.vulnerabilities_dir
-            os.makedirs(result_dir, exist_ok=True)
-            result_file = os.path.join(result_dir, f"{sanitized_mac_address}_{ip}_vuln_scan.txt")
+                summary_text = "; ".join(sorted(set(vulnerability_entries)))
             
-            # Open the file in write mode to clear its contents if it exists, then close it
-            if os.path.exists(result_file):
-                open(result_file, 'w').close()
+                # Update SQLite database (ONLY source of truth)
+                if mac and mac.lower() not in ['unknown', '00:00:00:00:00:00', '']:
+                    _bl_on  = self.shared_data.config.get('blacklistcheck', True)
+                    _mac_bl = self.shared_data.config.get('mac_scan_blacklist', [])
+                    _ip_bl  = self.shared_data.config.get('ip_scan_blacklist', [])
+                    if _bl_on and (mac.lower().strip() in _mac_bl or ip in _ip_bl):
+                        logger.debug(f"Skipping blacklisted host {ip} ({mac}) in vuln scanner")
+                        return
+                    try:
+                        # Merge ports
+                        all_ports = sorted(set(port_vulnerabilities.keys()), key=lambda x: int(x) if x.isdigit() else 0)
+                        ports_str = ','.join(all_ports)
+
+                        # Update host with vulnerability and port information
+                        self.db.upsert_host(
+                            mac=mac.lower().strip(),
+                            ip=ip,
+                            ports=ports_str,
+                            vulnerabilities=summary_text
+                        )
+                        logger.info(f"✅ Updated database with {len(vulnerability_entries)} vulnerabilities for {mac} ({ip})")
+                    except Exception as db_error:
+                        logger.error(f"Failed to update database with vulnerabilities: {db_error}")
+                else:
+                    logger.warning(f"Invalid MAC address for {ip}, cannot update database")
+
+            except Exception as e:
+                logger.error(f"Error updating database with detailed vulnerabilities for {ip}: {e}")
+
+        def save_results(self, mac_address, ip, scan_result):
+            """
+            Saves the detailed scan results to a file.
+            """
+            try:
+                sanitized_mac_address = mac_address.replace(":", "")
+                result_dir = self.shared_data.vulnerabilities_dir
+                os.makedirs(result_dir, exist_ok=True)
+                result_file = os.path.join(result_dir, f"{sanitized_mac_address}_{ip}_vuln_scan.txt")
             
-            # Write the new scan result to the file
-            with open(result_file, 'w') as file:
-                file.write(scan_result)
+                # Open the file in write mode to clear its contents if it exists, then close it
+                if os.path.exists(result_file):
+                    open(result_file, 'w').close()
             
-            logger.info(f"Results saved to {result_file}")
-        except Exception as e:
-            logger.error(f"Error saving scan results for {ip}: {e}")
+                # Write the new scan result to the file
+                with open(result_file, 'w') as file:
+                    file.write(scan_result)
+            
+                logger.info(f"Results saved to {result_file}")
+            except Exception as e:
+                logger.error(f"Error saving scan results for {ip}: {e}")
 
 
-    def save_summary(self):
-        """
-        Log summary of vulnerability scans - all data is in SQLite database.
-        """
-        try:
-            # Get statistics from database
-            all_hosts = self.db.get_all_hosts()
-            hosts_with_vulns = [h for h in all_hosts if h.get('vulnerabilities')]
+        def save_summary(self):
+            """
+            Log summary of vulnerability scans - all data is in SQLite database.
+            """
+            try:
+                # Get statistics from database
+                all_hosts = self.db.get_all_hosts()
+                hosts_with_vulns = [h for h in all_hosts if h.get('vulnerabilities')]
             
-            logger.info(f"="*60)
-            logger.info(f"VULNERABILITY SCAN SUMMARY")
-            logger.info(f"="*60)
-            logger.info(f"Total hosts scanned: {len(self.scan_results)}")
-            logger.info(f"Hosts with vulnerabilities: {len(hosts_with_vulns)}")
-            logger.info(f"All data stored in SQLite database: {self.db.db_path}")
-            logger.info(f"="*60)
-        except Exception as e:
-            logger.error(f"Error generating summary: {e}")
+                logger.info(f"="*60)
+                logger.info(f"VULNERABILITY SCAN SUMMARY")
+                logger.info(f"="*60)
+                logger.info(f"Total hosts scanned: {len(self.scan_results)}")
+                logger.info(f"Hosts with vulnerabilities: {len(hosts_with_vulns)}")
+                logger.info(f"All data stored in SQLite database: {self.db.db_path}")
+                logger.info(f"="*60)
+            except Exception as e:
+                logger.error(f"Error generating summary: {e}")
 
-    def force_scan_all_hosts(self, real_time_callback=None):
-        """
-        Force scan all alive hosts in the database regardless of previous scan status.
-        This bypasses the retry delays and previous scan status checks.
+        def force_scan_all_hosts(self, real_time_callback=None):
+            """
+            Force scan all alive hosts in the database regardless of previous scan status.
+            This bypasses the retry delays and previous scan status checks.
         
-        Args:
-            real_time_callback: Optional callback function for real-time updates
-        """
-        try:
-            # Read alive hosts from SQLite database
-            db_hosts = self.db.get_all_hosts()
-            if not db_hosts:
-                logger.warning("No hosts found in database for vulnerability scanning")
+            Args:
+                real_time_callback: Optional callback function for real-time updates
+            """
+            try:
+                # Read alive hosts from SQLite database
+                db_hosts = self.db.get_all_hosts()
+                if not db_hosts:
+                    logger.warning("No hosts found in database for vulnerability scanning")
+                    if real_time_callback:
+                        real_time_callback("error", {"message": "No hosts found in database"})
+                    return 0
+            
+                # Filter for alive hosts (status == 'alive')
+                alive_hosts = [host for host in db_hosts if host.get('status') == 'alive']
+            
+                if not alive_hosts:
+                    logger.warning("No alive hosts found in database")
+                    if real_time_callback:
+                        real_time_callback("error", {"message": "No alive hosts found"})
+                    return 0
+            
+                scanned_count = 0
+            
+                logger.info(f"Force scanning {len(alive_hosts)} alive hosts for vulnerabilities...")
+                nmap_logger.log_scan_operation(f"Force vulnerability scan", f"Scanning {len(alive_hosts)} hosts")
+            
+                # Send initial progress update
                 if real_time_callback:
-                    real_time_callback("error", {"message": "No hosts found in database"})
+                    real_time_callback("scan_started", {
+                        "total_hosts": len(alive_hosts),
+                        "scanned": 0,
+                        "current_ip": None
+                    })
+            
+                for i, host in enumerate(alive_hosts):
+                    ip = host.get("ip", "")
+                    mac = host.get("mac", "")
+                    if not ip or not mac:
+                        continue
+                    
+                    try:
+                        # Send progress update
+                        if real_time_callback:
+                            real_time_callback("scan_progress", {
+                                "total_hosts": len(alive_hosts),
+                                "scanned": i,
+                                "current_ip": ip,
+                                "current_host": host.get("hostname", ""),
+                                "current_mac": mac,
+                                "progress_percent": int((i / len(alive_hosts)) * 100)
+                            })
+                    
+                        # Convert database format to legacy row format for compatibility
+                        row = {
+                            "IPs": ip,
+                            "Hostnames": host.get("hostname", ""),
+                            "MAC Address": mac,
+                            "Ports": host.get("ports", ""),
+                            "Alive": "1"
+                        }
+                    
+                        logger.info(f"Scanning {ip} ({i+1}/{len(alive_hosts)}) for vulnerabilities...")
+                        result = self.execute(ip, row, "NmapVulnScanner")
+                    
+                        if result == 'success':
+                            scanned_count += 1
+                            # Update scan status in database
+                            try:
+                                self.db.update_host_action_status(
+                                    mac=mac.lower().strip(),
+                                    action_name='NmapVulnScanner',
+                                    status='success'
+                                )
+                            except Exception as db_error:
+                                logger.error(f"Failed to update scan status in database: {db_error}")
+                        
+                            # Send real-time update with scan results
+                            if real_time_callback:
+                                self._send_host_update(real_time_callback, ip, row, "success")
+                    
+                        elif result == 'skipped':
+                            # Host was skipped (already scanned)
+                            logger.debug(f"Host {ip} skipped - already scanned")
+                            # Don't update database status - keep existing status
+                            if real_time_callback:
+                                self._send_host_update(real_time_callback, ip, row, "skipped")
+                            
+                        else:
+                            # Scan failed
+                            scanned_count += 1  # Count failed attempts
+                            # Update failed status in database
+                            try:
+                                self.db.update_host_action_status(
+                                    mac=mac.lower().strip(),
+                                    action_name='NmapVulnScanner',
+                                    status='failed'
+                                )
+                            except Exception as db_error:
+                                logger.error(f"Failed to update failed status in database: {db_error}")
+                        
+                            # Send real-time update for failed scan
+                            if real_time_callback:
+                                self._send_host_update(real_time_callback, ip, row, "failed")
+                        
+                    except Exception as e:
+                        logger.error(f"Error force scanning {ip}: {e}")
+                        if real_time_callback:
+                            real_time_callback("scan_error", {
+                                "ip": ip,
+                                "error": str(e)
+                            })
+            
+                # Send completion update
+                if real_time_callback:
+                    real_time_callback("scan_completed", {
+                        "total_hosts": len(alive_hosts),
+                        "scanned": scanned_count,
+                        "success_count": scanned_count
+                    })
+                    
+                logger.info(f"Force scan completed. Successfully scanned {scanned_count} hosts.")
+                return scanned_count
+            
+            except Exception as e:
+                logger.error(f"Error in force_scan_all_hosts: {e}")
+                if real_time_callback:
+                    real_time_callback("error", {"message": str(e)})
                 return 0
+
+        def _send_host_update(self, callback, ip, row, status):
+            """Send real-time update for a scanned host"""
+            try:
+                # Get vulnerability data if available
+                vulnerabilities = []
+                if hasattr(self.shared_data, 'network_intelligence') and self.shared_data.network_intelligence:
+                    # Get vulnerabilities from network intelligence
+                    network_id = self.shared_data.network_intelligence.get_current_network_id()
+                    if network_id in self.shared_data.network_intelligence.active_vulnerabilities:
+                        host_vulns = [v for v in self.shared_data.network_intelligence.active_vulnerabilities[network_id].values() 
+                                     if v.get('host') == ip]
+                        vulnerabilities = host_vulns
             
-            # Filter for alive hosts (status == 'alive')
+                host_data = {
+                    "ip": ip,
+                    "hostname": row.get("Hostnames", ""),
+                    "mac": row.get("MAC Address", ""),
+                    "ports": row.get("Ports", ""),
+                    "alive": row.get("Alive", "0"),
+                    "scan_status": status,
+                    "vulnerabilities": vulnerabilities,
+                    "last_scan": datetime.now().isoformat()
+                }
+            
+                callback("host_updated", host_data)
+            
+            except Exception as e:
+                logger.error(f"Error sending host update: {e}")
+
+        def scan_single_host_realtime(self, ip, hostname="", mac="", ports="", callback=None):
+            """
+            Scan a single host in real-time and send updates via callback
+        
+            Args:
+                ip: IP address to scan
+                hostname: Hostname of the target
+                mac: MAC address of the target
+                ports: Ports to scan (string or list)
+                callback: Function to call with real-time updates
+            """
+            try:
+                if callback:
+                    callback("scan_started", {
+                        "ip": ip,
+                        "hostname": hostname,
+                        "mac": mac
+                    })
+            
+                # Create a row object for compatibility
+                row = {
+                    "IPs": ip,
+                    "Hostnames": hostname,
+                    "MAC Address": mac,
+                    "Ports": ports,
+                    "Alive": "1"
+                }
+            
+                # Execute the scan
+                result = self.execute(ip, row, "NmapVulnScanner")
+            
+                # Send completion update
+                if callback:
+                    self._send_host_update(callback, ip, row, result)
+                    callback("scan_completed", {
+                        "ip": ip,
+                        "status": result,
+                        "timestamp": datetime.now().isoformat()
+                    })
+                
+                return result
+            
+            except Exception as e:
+                logger.error(f"Error in single host scan for {ip}: {e}")
+                if callback:
+                    callback("scan_error", {
+                        "ip": ip,
+                        "error": str(e)
+                    })
+                return "failed"
+
+    if __name__ == "__main__":
+        shared_data = SharedData()
+        try:
+            nmap_vuln_scanner = NmapVulnScanner(shared_data)
+            logger.info("Starting vulnerability scans from database...")
+
+            # Load alive hosts from SQLite database
+            db = get_db(currentdir=shared_data.currentdir)
+            db_hosts = db.get_all_hosts()
             alive_hosts = [host for host in db_hosts if host.get('status') == 'alive']
-            
+        
             if not alive_hosts:
                 logger.warning("No alive hosts found in database")
-                if real_time_callback:
-                    real_time_callback("error", {"message": "No alive hosts found"})
-                return 0
-            
-            scanned_count = 0
-            
-            logger.info(f"Force scanning {len(alive_hosts)} alive hosts for vulnerabilities...")
-            nmap_logger.log_scan_operation(f"Force vulnerability scan", f"Scanning {len(alive_hosts)} hosts")
-            
-            # Send initial progress update
-            if real_time_callback:
-                real_time_callback("scan_started", {
-                    "total_hosts": len(alive_hosts),
-                    "scanned": 0,
-                    "current_ip": None
-                })
-            
-            for i, host in enumerate(alive_hosts):
-                ip = host.get("ip", "")
-                mac = host.get("mac", "")
-                if not ip or not mac:
-                    continue
-                    
-                try:
-                    # Send progress update
-                    if real_time_callback:
-                        real_time_callback("scan_progress", {
-                            "total_hosts": len(alive_hosts),
-                            "scanned": i,
-                            "current_ip": ip,
-                            "current_host": host.get("hostname", ""),
-                            "current_mac": mac,
-                            "progress_percent": int((i / len(alive_hosts)) * 100)
-                        })
-                    
-                    # Convert database format to legacy row format for compatibility
-                    row = {
-                        "IPs": ip,
-                        "Hostnames": host.get("hostname", ""),
-                        "MAC Address": mac,
-                        "Ports": host.get("ports", ""),
-                        "Alive": "1"
-                    }
-                    
-                    logger.info(f"Scanning {ip} ({i+1}/{len(alive_hosts)}) for vulnerabilities...")
-                    result = self.execute(ip, row, "NmapVulnScanner")
-                    
-                    if result == 'success':
-                        scanned_count += 1
-                        # Update scan status in database
-                        try:
-                            self.db.update_host_action_status(
-                                mac=mac.lower().strip(),
-                                action_name='NmapVulnScanner',
-                                status='success'
-                            )
-                        except Exception as db_error:
-                            logger.error(f"Failed to update scan status in database: {db_error}")
-                        
-                        # Send real-time update with scan results
-                        if real_time_callback:
-                            self._send_host_update(real_time_callback, ip, row, "success")
-                    
-                    elif result == 'skipped':
-                        # Host was skipped (already scanned)
-                        logger.debug(f"Host {ip} skipped - already scanned")
-                        # Don't update database status - keep existing status
-                        if real_time_callback:
-                            self._send_host_update(real_time_callback, ip, row, "skipped")
-                            
-                    else:
-                        # Scan failed
-                        scanned_count += 1  # Count failed attempts
-                        # Update failed status in database
-                        try:
-                            self.db.update_host_action_status(
-                                mac=mac.lower().strip(),
-                                action_name='NmapVulnScanner',
-                                status='failed'
-                            )
-                        except Exception as db_error:
-                            logger.error(f"Failed to update failed status in database: {db_error}")
-                        
-                        # Send real-time update for failed scan
-                        if real_time_callback:
-                            self._send_host_update(real_time_callback, ip, row, "failed")
-                        
-                except Exception as e:
-                    logger.error(f"Error force scanning {ip}: {e}")
-                    if real_time_callback:
-                        real_time_callback("scan_error", {
-                            "ip": ip,
-                            "error": str(e)
-                        })
-            
-            # Send completion update
-            if real_time_callback:
-                real_time_callback("scan_completed", {
-                    "total_hosts": len(alive_hosts),
-                    "scanned": scanned_count,
-                    "success_count": scanned_count
-                })
-                    
-            logger.info(f"Force scan completed. Successfully scanned {scanned_count} hosts.")
-            return scanned_count
-            
-        except Exception as e:
-            logger.error(f"Error in force_scan_all_hosts: {e}")
-            if real_time_callback:
-                real_time_callback("error", {"message": str(e)})
-            return 0
-
-    def _send_host_update(self, callback, ip, row, status):
-        """Send real-time update for a scanned host"""
-        try:
-            # Get vulnerability data if available
-            vulnerabilities = []
-            if hasattr(self.shared_data, 'network_intelligence') and self.shared_data.network_intelligence:
-                # Get vulnerabilities from network intelligence
-                network_id = self.shared_data.network_intelligence.get_current_network_id()
-                if network_id in self.shared_data.network_intelligence.active_vulnerabilities:
-                    host_vulns = [v for v in self.shared_data.network_intelligence.active_vulnerabilities[network_id].values() 
-                                 if v.get('host') == ip]
-                    vulnerabilities = host_vulns
-            
-            host_data = {
-                "ip": ip,
-                "hostname": row.get("Hostnames", ""),
-                "mac": row.get("MAC Address", ""),
-                "ports": row.get("Ports", ""),
-                "alive": row.get("Alive", "0"),
-                "scan_status": status,
-                "vulnerabilities": vulnerabilities,
-                "last_scan": datetime.now().isoformat()
-            }
-            
-            callback("host_updated", host_data)
-            
-        except Exception as e:
-            logger.error(f"Error sending host update: {e}")
-
-    def scan_single_host_realtime(self, ip, hostname="", mac="", ports="", callback=None):
-        """
-        Scan a single host in real-time and send updates via callback
+                exit(0)
         
-        Args:
-            ip: IP address to scan
-            hostname: Hostname of the target
-            mac: MAC address of the target
-            ports: Ports to scan (string or list)
-            callback: Function to call with real-time updates
-        """
-        try:
-            if callback:
-                callback("scan_started", {
-                    "ip": ip,
-                    "hostname": hostname,
-                    "mac": mac
-                })
-            
-            # Create a row object for compatibility
-            row = {
-                "IPs": ip,
-                "Hostnames": hostname,
-                "MAC Address": mac,
-                "Ports": ports,
-                "Alive": "1"
-            }
-            
-            # Execute the scan
-            result = self.execute(ip, row, "NmapVulnScanner")
-            
-            # Send completion update
-            if callback:
-                self._send_host_update(callback, ip, row, result)
-                callback("scan_completed", {
-                    "ip": ip,
-                    "status": result,
-                    "timestamp": datetime.now().isoformat()
-                })
-                
-            return result
-            
+            logger.info(f"Found {len(alive_hosts)} alive hosts in database")
+
+            # Execute the scan on each IP with concurrency
+            with Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                "[progress.percentage]{task.percentage:>3.1f}%",
+                console=Console()
+            ) as progress:
+                task = progress.add_task("Scanning vulnerabilities...", total=len(alive_hosts))
+                futures = []
+                with ThreadPoolExecutor(max_workers=2) as executor:  # Adjust the number of workers for RPi Zero
+                    for host in alive_hosts:
+                        # Convert database format to legacy row format
+                        row = {
+                            "IPs": host.get("ip", ""),
+                            "Hostnames": host.get("hostname", ""),
+                            "MAC Address": host.get("mac", ""),
+                            "Ports": host.get("ports", ""),
+                            "Alive": "1"
+                        }
+                        ip = row["IPs"]
+                        if ip:
+                            futures.append(executor.submit(nmap_vuln_scanner.execute, ip, row, b_status))
+
+                    for future in as_completed(futures):
+                        progress.update(task, advance=1)
+
+            # Log summary (data is in SQLite database)
+            nmap_vuln_scanner.save_summary()
+            logger.info(f"Total scans performed: {len(nmap_vuln_scanner.scan_results)}")
+            logger.info(f"All vulnerability data stored in SQLite database")
+            exit(len(nmap_vuln_scanner.scan_results))
         except Exception as e:
-            logger.error(f"Error in single host scan for {ip}: {e}")
-            if callback:
-                callback("scan_error", {
-                    "ip": ip,
-                    "error": str(e)
-                })
-            return "failed"
-
-if __name__ == "__main__":
-    shared_data = SharedData()
-    try:
-        nmap_vuln_scanner = NmapVulnScanner(shared_data)
-        logger.info("Starting vulnerability scans from database...")
-
-        # Load alive hosts from SQLite database
-        db = get_db(currentdir=shared_data.currentdir)
-        db_hosts = db.get_all_hosts()
-        alive_hosts = [host for host in db_hosts if host.get('status') == 'alive']
-        
-        if not alive_hosts:
-            logger.warning("No alive hosts found in database")
-            exit(0)
-        
-        logger.info(f"Found {len(alive_hosts)} alive hosts in database")
-
-        # Execute the scan on each IP with concurrency
-        with Progress(
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            "[progress.percentage]{task.percentage:>3.1f}%",
-            console=Console()
-        ) as progress:
-            task = progress.add_task("Scanning vulnerabilities...", total=len(alive_hosts))
-            futures = []
-            with ThreadPoolExecutor(max_workers=2) as executor:  # Adjust the number of workers for RPi Zero
-                for host in alive_hosts:
-                    # Convert database format to legacy row format
-                    row = {
-                        "IPs": host.get("ip", ""),
-                        "Hostnames": host.get("hostname", ""),
-                        "MAC Address": host.get("mac", ""),
-                        "Ports": host.get("ports", ""),
-                        "Alive": "1"
-                    }
-                    ip = row["IPs"]
-                    if ip:
-                        futures.append(executor.submit(nmap_vuln_scanner.execute, ip, row, b_status))
-
-                for future in as_completed(futures):
-                    progress.update(task, advance=1)
-
-        # Log summary (data is in SQLite database)
-        nmap_vuln_scanner.save_summary()
-        logger.info(f"Total scans performed: {len(nmap_vuln_scanner.scan_results)}")
-        logger.info(f"All vulnerability data stored in SQLite database")
-        exit(len(nmap_vuln_scanner.scan_results))
-    except Exception as e:
-        logger.error(f"Error: {e}")
+            logger.error(f"Error: {e}")
