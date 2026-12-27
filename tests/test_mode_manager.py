@@ -370,7 +370,387 @@ def test_cli_status_and_preflight_json(tmp_path, capsys):
 def test_source_has_no_mutating_commands():
     src = open(os.path.join(ROOT, "scripts", "mode_manager.py"),
                encoding="utf-8").read()
+    # The framebuffer handoff plan records future systemctl argv as
+    # inert data (executed=False, gated); what must never exist is
+    # a way to run them: no sudo, no shell, and the probe runner
+    # refuses every mutating argv shape (asserted below + above).
     for forbidden in ('"sudo"', "shell=True", "os.system",
-                      '"restart"', '"stop"', '"start"',
                       "set type monitor", "power off", "power on"):
         assert forbidden not in src, forbidden
+    for argv in (("systemctl", "stop", "ragnar.service"),
+                 ("systemctl", "start", "pwnagotchi.service"),
+                 ("systemctl", "start", "bettercap.service")):
+        assert mm.is_read_only(argv) is False
+        with pytest.raises(ValueError):
+            mm.default_runner(argv)
+
+
+# ------------------------------------------------------- first-start
+
+IW_WLAN1 = IW_HOME + """\
+phy#1
+\tInterface wlan1
+\t\tifindex 4
+\t\ttype managed
+"""
+
+SECRET = "s3cr3t-marker-value"
+
+
+def good_config(password=SECRET, pairing="false", local_mode="true",
+                display_type="waveshare35lcd", rotation=0,
+                whitelist='"Wi-Fi, Wi-Not?", "de:36:0c:fd:53:50", '
+                          '"de:36:0c:fd:53:51"',
+                handshakes=None, plugin_enabled="true"):
+    shakes = f'\n[bettercap]\nhandshakes = "{handshakes}"\n' \
+        if handshakes else ""
+    return f"""
+[main]
+whitelist = [{whitelist}]
+
+[main.plugins.pwnagotchlink]
+enabled = {plugin_enabled}
+allow_pwnagotchlink_pairing = {pairing}
+local_mode = {local_mode}
+
+[ui.display]
+enabled = true
+type = "{display_type}"
+rotation = {rotation}
+
+[ui.web]
+auth = true
+username = "aaron"
+password = "{password}"
+{shakes}"""
+
+
+def make_first_start_probes(tmp_path, runner=None, lamp=None,
+                            config_text=None, manual=True,
+                            handshakes=True, deps=None,
+                            config_handshakes=False):
+    """Probes with every first-start path inside tmp_path."""
+    base = make_probes(tmp_path, runner=runner, lamp=lamp)
+    shakes_dir = tmp_path / "handshakes"
+    if handshakes:
+        shakes_dir.mkdir(exist_ok=True)
+    if config_text is None:
+        config_text = good_config(
+            handshakes=str(shakes_dir) if config_handshakes else None)
+    config = tmp_path / "config.toml"
+    config.write_text(config_text, encoding="utf-8")
+    manual_flag = tmp_path / ".ragnar-manual-mode"
+    if manual:
+        manual_flag.touch()
+    fb_name = tmp_path / "fb_name"
+    fb_name.write_text("ili9486drmfb\n", encoding="utf-8")
+    fb_size = tmp_path / "fb_size"
+    fb_size.write_text("480,320\n", encoding="utf-8")
+    allowed = deps if deps is not None else {
+        "flask", "flask_wtf", "tomlkit", "cryptography", "scapy"}
+    return mm.Probes(
+        runner=base.runner, status_json=base.status_json,
+        resolv_conf=base.resolv_conf, clock=lambda: NOW,
+        pwn_config=config, manual_flag=manual_flag,
+        handshakes_dir=None if config_handshakes else shakes_dir,
+        fb_device=tmp_path / "fb0", fb_name=fb_name, fb_size=fb_size,
+        dependency_finder=lambda name: object() if name in allowed
+        else None)
+
+
+def first_start_report(tmp_path, probes, **kwargs):
+    status = mm.collect_status(probes)
+    return mm.evaluate_first_start(
+        status, probes.first_start_facts(), **kwargs)
+
+
+def checks_by_name(report):
+    return {c["name"]: c for c in report["checks"]}
+
+
+def test_first_start_all_ready_with_lamp_misses_as_warning(tmp_path):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1),
+        lamp=lamp_json(misses=9))
+    report = first_start_report(tmp_path, probes)
+    assert report["field_ready"] is True
+    assert report["blockers"] == []
+    checks = checks_by_name(report)
+    assert checks["wlan1_present"]["status"] == "pass"
+    assert checks["display_waveshare35lcd_rotation0"]["status"] == "pass"
+    assert checks["whitelist_home_bssid"]["status"] == "pass"
+    assert checks["pairing_state"]["status"] == "pass"
+    # Lamp already degraded: baseline recorded, warning, no block.
+    lamp_check = checks["lamp_baseline_recorded"]
+    assert lamp_check["status"] == "warn"
+    assert lamp_check["blocker"] is False
+    assert lamp_check["actual"]["consecutive_misses"] == 9
+    assert any("pre-existing" in w for w in report["warnings"])
+    # The web password value never appears anywhere in the report.
+    assert SECRET not in json.dumps(report)
+    assert checks["web_password_set"]["actual"]["length"] == len(SECRET)
+
+
+def test_first_start_live_mirror_blocked(tmp_path):
+    # Live Pi 2026-12-26: wlan0 only, /etc/pwnagotchi unreadable
+    # unprivileged (config + flag + handshakes all unknown).
+    probes = make_first_start_probes(tmp_path, lamp=lamp_json(misses=9))
+    probes.pwn_config = tmp_path / "no-such-dir" / "config.toml"
+    probes.manual_flag = tmp_path / "no-such-dir" / ".ragnar-manual-mode"
+    probes.handshakes_dir = tmp_path / "no-such-dir" / "handshakes"
+    # Simulate permission-denied (unknown) rather than absent.
+    facts = probes.first_start_facts()
+    facts["config"] = {"state": "unreadable",
+                       "path": "/etc/pwnagotchi/config.toml",
+                       "reason": "permission denied (needs a "
+                                 "root/parent check; not guessing "
+                                 "at the contents)",
+                       "summary": None}
+    facts["manual_flag"] = {"state": "unknown",
+                            "path": "/etc/pwnagotchi/"
+                                    ".ragnar-manual-mode",
+                            "reason": "permission denied"}
+    facts["handshakes"] = {"state": "unknown",
+                           "path": "/etc/pwnagotchi/handshakes",
+                           "reason": "permission denied",
+                           "is_dir": None, "writable": None}
+    status = mm.collect_status(probes)
+    report = mm.evaluate_first_start(status, facts)
+    assert report["field_ready"] is False
+    checks = checks_by_name(report)
+    assert checks["wlan1_present"]["status"] == "fail"
+    assert checks["wlan1_present"]["blocker"] is True
+    for name in ("pwn_config_readable",
+                 "display_waveshare35lcd_rotation0", "manual_mode_flag",
+                 "pairing_state", "whitelist_home_ssid",
+                 "whitelist_home_bssid", "web_password_set",
+                 "handshakes_dir"):
+        assert checks[name]["status"] == "unknown", name
+        assert checks[name]["blocker"] is True, name
+    joined = " ".join(report["blockers"])
+    assert "no wlan1 adapter" in joined
+    assert "de:36:0c:fd:53:50" in joined  # BSSID unverified/missing
+    assert "permission denied" in joined
+    assert "blocked" in report["verdict"]
+
+
+def test_first_start_pairing_armed_needs_declared_session(tmp_path):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1),
+        config_text=good_config(pairing="true"))
+    report = first_start_report(tmp_path, probes)
+    check = checks_by_name(report)["pairing_state"]
+    assert check["status"] == "warn" and check["blocker"] is True
+    assert report["field_ready"] is False
+
+    report = first_start_report(tmp_path, probes, pairing_session=True)
+    check = checks_by_name(report)["pairing_state"]
+    assert check["status"] == "warn" and check["blocker"] is False
+    assert report["field_ready"] is True
+    assert any("pairing session" in w for w in report["warnings"])
+
+
+def test_first_start_display_whitelist_password_blockers(tmp_path):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1),
+        config_text=good_config(
+            display_type="waveshare_4", rotation=180,
+            whitelist='"SomeOtherNet"', password="changeme"))
+    report = first_start_report(tmp_path, probes)
+    checks = checks_by_name(report)
+    assert report["field_ready"] is False
+    assert checks["display_waveshare35lcd_rotation0"]["status"] == "fail"
+    assert checks["whitelist_home_ssid"]["status"] == "fail"
+    assert checks["whitelist_home_bssid"]["status"] == "fail"
+    assert checks["whitelist_gateway_mac"]["status"] == "warn"
+    assert checks["whitelist_gateway_mac"]["blocker"] is False
+    assert checks["web_password_set"]["status"] == "fail"
+    assert "known default" in checks["web_password_set"]["detail"]
+    assert "changeme" not in json.dumps(
+        checks["web_password_set"]["actual"])
+
+
+def test_first_start_short_password_and_legacy_pairing_key(tmp_path):
+    summary = mm.summarize_pwn_config({
+        "main": {"plugins": {"pwnagotchlink": {
+            "allow_pairing": True, "local_mode": "true"}}},
+        "ui": {"web": {"password": "short", "username": "changeme"}},
+    })
+    assert summary["pairing_armed"] is True  # legacy fallback
+    # local_mode must be a real TOML boolean, not the string.
+    assert summary["local_mode"] is False
+    assert summary["web_password_length"] == 5
+    assert summary["web_password_is_default"] is False
+    assert summary["web_username_is_default"] is True
+    assert "short" not in json.dumps(summary)
+
+
+def test_first_start_deps_and_handshakes_and_manual(tmp_path):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1), manual=False,
+        handshakes=False, deps={"flask", "tomlkit"})
+    report = first_start_report(tmp_path, probes)
+    checks = checks_by_name(report)
+    assert checks["dependencies_required"]["status"] == "fail"
+    assert "flask_wtf" in checks["dependencies_required"]["detail"]
+    assert "cryptography" in checks["dependencies_required"]["detail"]
+    # scapy is optional: warning only.
+    assert checks["dependencies_optional"]["status"] == "warn"
+    assert checks["dependencies_optional"]["blocker"] is False
+    assert checks["manual_mode_flag"]["status"] == "fail"
+    assert checks["handshakes_dir"]["status"] == "fail"
+    assert report["field_ready"] is False
+
+
+def test_first_start_handshakes_from_config_and_not_writable_warn(
+        tmp_path):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1),
+        config_handshakes=True)
+    facts = probes.first_start_facts()
+    assert facts["handshakes"]["path"] == str(tmp_path / "handshakes")
+    assert facts["handshakes"]["writable"] is True
+    # Exists but not writable by invoking user: warn (root service).
+    facts["handshakes"]["writable"] = False
+    status = mm.collect_status(probes)
+    report = mm.evaluate_first_start(status, facts)
+    check = checks_by_name(report)["handshakes_dir"]
+    assert check["status"] == "warn" and check["blocker"] is False
+    assert report["field_ready"] is True
+
+
+def test_first_start_lamp_baseline_missing_or_stale_blocks(tmp_path):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1),
+        lamp=lamp_json(heartbeat="2026-12-27T00:00:00Z"))
+    report = first_start_report(tmp_path, probes)
+    check = checks_by_name(report)["lamp_baseline_recorded"]
+    assert check["status"] == "fail" and check["blocker"] is True
+    assert "stale" in check["detail"]
+
+    probes.status_json = tmp_path / "missing-status.json"
+    report = first_start_report(tmp_path, probes)
+    check = checks_by_name(report)["lamp_baseline_recorded"]
+    assert check["status"] == "fail"
+    assert "not recorded" in check["detail"]
+
+
+def test_read_pwn_config_states(tmp_path):
+    missing = mm.read_pwn_config(tmp_path / "nope.toml")
+    assert missing["state"] == "missing" and missing["summary"] is None
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[main\nwhitelist = [", encoding="utf-8")
+    assert mm.read_pwn_config(bad)["state"] == "parse_error"
+    # A directory where the file should be: unreadable, not a crash.
+    assert mm.read_pwn_config(tmp_path)["state"] == "unreadable"
+    state, _ = mm._classify_oserror(PermissionError(13, "denied"))
+    assert state == "unreadable"
+    assert mm._path_state(tmp_path / "absent")["state"] == "absent"
+    assert mm._path_state(tmp_path)["state"] == "present"
+
+
+def test_whitelist_mac_prefix_entries():
+    assert mm._whitelist_has_mac(["de:36:0c"], "de:36:0c:fd:53:50")
+    assert mm._whitelist_has_mac(["DE:36:0C:FD:53:50"],
+                                 "de:36:0c:fd:53:50")
+    assert not mm._whitelist_has_mac(["Wi-Fi, Wi-Not?"],
+                                     "de:36:0c:fd:53:50")
+    assert not mm._whitelist_has_mac(["de:36:0c:fd:53:51"],
+                                     "de:36:0c:fd:53:50")
+
+
+# ------------------------------------------------- framebuffer handoff
+
+def test_framebuffer_handoff_plan_order_and_never_executes(tmp_path):
+    runner = FakeRunner()
+    probes = make_first_start_probes(tmp_path, runner=runner)
+    status = mm.collect_status(probes)
+    calls_before = list(runner.calls)
+    plan = mm.framebuffer_handoff_plan(status, fb=probes.fb_info())
+    assert plan["dry_run"] is True and plan["executed"] is False
+    assert plan["fb"]["name"] == "ili9486drmfb"
+    assert plan["fb"]["virtual_size"] == "480,320"
+    names = [s["step"] for s in plan["steps"]]
+    assert names == [
+        "verify_fb_device", "snapshot_home_state",
+        "verify_fb_owner_before", "stop_ragnar_renderer",
+        "verify_fb_released", "start_bettercap", "start_pwnagotchi",
+        "verify_pwnagotchi_owns_fb", "field_session",
+        "stop_pwnagotchi", "stop_bettercap",
+        "verify_fb_released_again", "start_ragnar_renderer",
+        "verify_ragnar_owns_fb_and_home",
+    ]
+    assert [s["order"] for s in plan["steps"]] == list(
+        range(1, len(names) + 1))
+    # Ragnar releases fb0 before Pwnagotchi starts; Pwnagotchi
+    # releases it before Ragnar restarts.
+    assert names.index("stop_ragnar_renderer") < \
+        names.index("start_pwnagotchi")
+    assert names.index("stop_pwnagotchi") < \
+        names.index("start_ragnar_renderer")
+    for step in plan["steps"]:
+        assert step["executed"] is False
+        assert step["result"] == "dry_run"
+        assert "not implemented" in step["gate"]
+        if step["argv"] is not None:
+            # Plan argv is data only and would be refused as a probe.
+            assert mm.is_read_only(tuple(step["argv"])) is False
+    # Building the plan ran no probes at all.
+    assert runner.calls == calls_before
+
+
+def test_cli_first_start_json_human_and_exit_codes(tmp_path, capsys):
+    probes = make_first_start_probes(
+        tmp_path, runner=FakeRunner(iw=IW_WLAN1),
+        lamp=lamp_json(misses=9))
+    rc = mm.main(["preflight", "--first-start", "--json"],
+                 probes=probes)
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    # Backward compatible top-level preflight keys.
+    assert report["to_mode"] == "field"
+    assert report["ready"] is False
+    assert report["switch_implemented"] is False
+    assert any("Alexa breaks" in w for w in report["warnings"])
+    assert report["first_start"]["field_ready"] is True
+    assert report["framebuffer_handoff"]["executed"] is False
+    assert SECRET not in json.dumps(report)
+
+    rc = mm.main(["preflight", "--first-start"], probes=probes)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "FIELD-READY" in out
+    assert "framebuffer handoff dry-run" in out
+    assert SECRET not in out
+
+    # Blocked first-start exits 1, plain preflight still exits 0.
+    blocked = make_first_start_probes(tmp_path)  # wlan0 only
+    rc = mm.main(["preflight", "--first-start", "--json"],
+                 probes=blocked)
+    assert rc == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["first_start"]["field_ready"] is False
+    assert any("wlan1" in b
+               for b in report["first_start"]["blockers"])
+    rc = mm.main(["preflight", "--json"], probes=blocked)
+    assert rc == 0
+    report = json.loads(capsys.readouterr().out)
+    assert "first_start" not in report
+
+
+def test_cli_handoff_dry_run_and_refusal(tmp_path, capsys):
+    runner = FakeRunner()
+    probes = make_first_start_probes(tmp_path, runner=runner)
+    rc = mm.main(["handoff", "--dry-run", "--json"], probes=probes)
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["executed"] is False
+    assert plan["steps"][3]["step"] == "stop_ragnar_renderer"
+    rc = mm.main(["handoff", "--dry-run"], probes=probes)
+    assert rc == 0
+    assert "nothing executed" in capsys.readouterr().out
+    rc = mm.main(["handoff"], probes=probes)
+    assert rc == 2
+    assert "refused" in capsys.readouterr().out
+    for argv in runner.calls:
+        assert mm.is_read_only(argv), argv

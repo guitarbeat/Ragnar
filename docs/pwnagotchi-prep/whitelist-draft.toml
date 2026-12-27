@@ -1,30 +1,158 @@
-# Pwnagotchi whitelist DRAFT - NOT APPLIED
-# Lane A read-only verify, 2026-12-26 evening CST (Pi clock 2026-12-27T01:21Z)
-# Source: iw wlan0 link/info, ip route/neigh, /etc/hosts on RagnarPwn. No scanning done by Lane A.
+# Pwnagotchi whitelist - MERGE READY, NOT APPLIED
+# Lane C, 2026-12-26 evening CST. Aaron approved this lane Dec 26, 2026.
+# Parent applies with sudo. Nothing here has been written to
+# /etc/pwnagotchi/config.toml, and pwnagotchi/bettercap were not started.
 #
-# Verified facts:
-#   Home SSID:        Wi-Fi, Wi-Not?
-#   Home BSSID (5GHz, ch 36, 5180 MHz): de:36:0c:fd:53:50
-#   Gateway:          192.168.0.1, MAC de:36:0c:fd:53:51 (from ip neigh, REACHABLE)
-#                     Note gateway MAC differs from BSSID in last octet (51 vs 50).
-#   Pi wlan0:         192.168.0.35/24, MAC d8:3a:dd:41:5b:c3, managed mode
-#   DNS/search:       192.168.0.1 / ht.home
+# Verified live on RagnarPwn, read-only (iw / ip / sysfs), 2026-12-26:
+#   Home SSID (exact, one name):  Wi-Fi, Wi-Not?
+#   Home BSSID (5 GHz, ch 36):    de:36:0c:fd:53:50
+#   Gateway:                      192.168.0.1, MAC de:36:0c:fd:53:51
+#   Pi wlan0:                     192.168.0.35/24, MAC d8:3a:dd:41:5b:c3,
+#                                 managed mode, associated to the BSSID above
+#   wlan1:                        absent (no USB adapter yet - first-start blocker)
+#
+# IMPORTANT, the reason this file exists:
+#   The live config whitelist is ["Wi-Fi", "Wi-Not?"], two entries.
+#   The actual SSID is the single string "Wi-Fi, Wi-Not?" (comma included,
+#   straight from `iw dev wlan0 link`). Neither current entry equals it,
+#   so today the home network is NOT whitelisted by SSID. The merged line
+#   below adds the exact SSID first and keeps the two existing entries
+#   (harmless, and they cover the day the router is ever split into two
+#   SSIDs with those names).
+#
+# Matching semantics, verified in the installed code, not assumed:
+#   /opt/pwnagotchi, version 2.9.5.8, pwnagotchi/agent.py line 214:
+#     ap['hostname'] in whitelist
+#       -> SSID match is EXACT and case-sensitive. No substring, no glob.
+#     ap['mac'].lower() in whitelist
+#       -> full BSSID match, but the entry must be lowercase (the code
+#          lowercases the AP MAC, not your entry). All MACs below are.
+#     ap['mac'][:13].lower() in whitelist
+#       -> a 13-char prefix entry like "de:36:0c:fd:5" would also match.
+#          Deliberately NOT used: that prefix is shared by the gateway
+#          and likely the router's other radios, and could cover a
+#          neighbour's AP from the same vendor batch. The exact SSID
+#          already covers every band broadcasting that name.
+#   Gateway MAC and Pi MAC are not access points, so they never match
+#   the AP filter above. They are kept because other plugins do
+#   substring matching against the whitelist (grid, wigle, wpa-sec via
+#   utils.remove_whitelisted), where they stop home captures being
+#   uploaded or reported. Harmless either way.
 #
 # Unknown, do NOT invent:
-#   Echo MAC/IP:      not identifiable from ARP table or /etc/hosts (hosts has no LAN entries;
-#                     ARP has many unlabeled REACHABLE entries). TODO: confirm from router/Alexa app.
-#   Lamp network id:  MELK-OA21 lamp is BLE via matter-lamp bridge, no WiFi MAC known.
-#                     TODO: add only if a WiFi identifier is confirmed from a trusted source.
+#   Echo MAC:      still unknown. TODO: read it from the router client
+#                  list or the Alexa app, then append it lowercase.
+#                  Until then the Echo is protected only as a client of
+#                  the whitelisted SSID/BSSID, which is the part that
+#                  stops deauths against the home AP.
+#   2.4 GHz BSSID: unknown. Covered by the exact SSID entry if it
+#                  broadcasts the same name. TODO: confirm from router.
+#   Lamp:          MELK-OA21 is BLE via the matter-lamp bridge, no WiFi
+#                  MAC known. Nothing to add.
 #
-# Merge into pwnagotchi config.toml under [main] after Aaron review. Do not apply as-is
-# without checking the existing config (Lane A could not read /etc/pwnagotchi, permission denied).
+# ---------------------------------------------------------------------
+# THE MERGED LINE (this is the whole change)
+# ---------------------------------------------------------------------
 
 [main]
-whitelist = [
-  "Wi-Fi, Wi-Not?",
-  "de:36:0c:fd:53:50",
-  "de:36:0c:fd:53:51",
-  "d8:3a:dd:41:5b:c3",
-  # TODO Echo MAC - unknown, confirm before adding
-  # TODO lamp WiFi MAC - unknown / likely BLE-only, confirm before adding
-]
+whitelist = ["Wi-Fi, Wi-Not?", "Wi-Fi", "Wi-Not?", "de:36:0c:fd:53:50", "de:36:0c:fd:53:51", "d8:3a:dd:41:5b:c3"]
+
+# ---------------------------------------------------------------------
+# PARENT APPLY SNIPPET (sudo, idempotent, backup first, TOML-validated)
+# ---------------------------------------------------------------------
+# Step 0: make sure no conf.d drop-in overrides the whitelist after
+# config.toml (drop-ins merge last and win). Expect no output. If a
+# line prints, stop and fix that file instead.
+#
+#   sudo grep -rn '^whitelist' /etc/pwnagotchi/conf.d/ 2>/dev/null; echo "exit=$?"
+#
+# Step 1: apply. Tested by Lane C against single-line, multi-line,
+# missing-whitelist, and already-merged configs; a second run prints
+# "unchanged" and writes nothing. It validates the new file parses as
+# TOML and holds exactly the merged list before it touches anything,
+# backs up to config.toml.bak-whitelist-<timestamp>, and replaces the
+# file atomically keeping mode and owner.
+#
+#   sudo python3 - /etc/pwnagotchi/config.toml <<'PY'
+# import os, re, shutil, sys, tempfile, time, tomllib
+# 
+# path = sys.argv[1] if len(sys.argv) > 1 else "/etc/pwnagotchi/config.toml"
+# new_line = 'whitelist = ["Wi-Fi, Wi-Not?", "Wi-Fi", "Wi-Not?", "de:36:0c:fd:53:50", "de:36:0c:fd:53:51", "d8:3a:dd:41:5b:c3"]'
+# 
+# with open(path, "rb") as f:
+#     before = tomllib.load(f)
+# old = before.get("main", {}).get("whitelist")
+# print("before:", old)
+# 
+# text = open(path).read()
+# lines = text.splitlines(keepends=True)
+# out, section, i, replaced = [], None, 0, False
+# while i < len(lines):
+#     line = lines[i]
+#     m = re.match(r"\s*\[([^\]]+)\]\s*(#.*)?$", line)
+#     if m:
+#         section = m.group(1).strip()
+#         out.append(line); i += 1
+#         continue
+#     if section == "main" and not replaced and re.match(r"\s*whitelist\s*=", line):
+#         # consume until the closing ] of this assignment (single or multi line)
+#         depth = line.count("[") - line.count("]")
+#         i += 1
+#         while depth > 0 and i < len(lines):
+#             depth += lines[i].count("[") - lines[i].count("]")
+#             i += 1
+#         out.append(new_line + "\n")
+#         replaced = True
+#         continue
+#     out.append(line); i += 1
+# 
+# if not replaced:
+#     # insert right after the [main] header; abort if there is no [main]
+#     idx = next((j for j, l in enumerate(out)
+#                 if re.match(r"\s*\[main\]\s*(#.*)?$", l)), None)
+#     if idx is None:
+#         sys.exit("ABORT: no [main] section in " + path)
+#     out.insert(idx + 1, new_line + "\n")
+# 
+# new_text = "".join(out)
+# after = tomllib.loads(new_text)  # validate before touching the file
+# assert after["main"]["whitelist"] == [
+#     "Wi-Fi, Wi-Not?", "Wi-Fi", "Wi-Not?",
+#     "de:36:0c:fd:53:50", "de:36:0c:fd:53:51", "d8:3a:dd:41:5b:c3",
+# ], after["main"]["whitelist"]
+# 
+# if new_text == text:
+#     print("unchanged: whitelist already merged, no backup, no write")
+#     sys.exit(0)
+# 
+# stamp = time.strftime("%Y%m%d-%H%M%S")
+# backup = f"{path}.bak-whitelist-{stamp}"
+# shutil.copy2(path, backup)
+# st = os.stat(path)
+# fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.toml.")
+# with os.fdopen(fd, "w") as f:
+#     f.write(new_text)
+# os.chmod(tmp, st.st_mode)
+# try:
+#     os.chown(tmp, st.st_uid, st.st_gid)
+# except PermissionError:
+#     pass
+# os.replace(tmp, path)
+# print("backup:", backup)
+# print("after: ", after["main"]["whitelist"])
+# PY
+#
+# Step 2: verify (the whitelist line is not a secret, safe to print):
+#
+#   sudo grep -n '^whitelist' /etc/pwnagotchi/config.toml
+#   sudo python3 -c "import tomllib; print(tomllib.load(open('/etc/pwnagotchi/config.toml','rb'))['main']['whitelist'])"
+#
+# Expected, both times, exactly:
+#   whitelist = ["Wi-Fi, Wi-Not?", "Wi-Fi", "Wi-Not?", "de:36:0c:fd:53:50", "de:36:0c:fd:53:51", "d8:3a:dd:41:5b:c3"]
+#
+# Rollback, if ever needed (use the backup name Step 1 printed):
+#
+#   sudo cp -a /etc/pwnagotchi/config.toml.bak-whitelist-<timestamp> /etc/pwnagotchi/config.toml
+#
+# Do not restart pwnagotchi to "test" this. It takes effect on the
+# first real start, which is gated on the adapter. See FIRST_START_PLAN.md.

@@ -20,12 +20,19 @@ only.
 ```sh
 python3 scripts/mode_manager.py status [--json]
 python3 scripts/mode_manager.py preflight [--to field|home] [--json]
+python3 scripts/mode_manager.py preflight --first-start [--pairing-session]
+    [--expect-ssid SSID] [--expect-bssid MAC ...]
+    [--config PATH] [--manual-flag PATH] [--handshakes-dir PATH] [--json]
+python3 scripts/mode_manager.py handoff --dry-run [--json]
 python3 scripts/mode_manager.py snapshot [--confirm] [--out-dir DIR] [--json]
 python3 scripts/mode_manager.py restore --dry-run [--snapshot PATH] [--json]
 ```
 
-Exit codes: `0` report produced, `1` restore verification has
-failing checks, `2` refused (missing gate flags / bad snapshot).
+Exit codes: `0` report produced (and, with `--first-start`, the
+first-start prerequisites are met), `1` restore verification or
+first-start preflight has failing checks, `2` refused (missing
+gate flags / bad snapshot). Plain `preflight` without
+`--first-start` keeps its original output shape and exit code.
 
 ## Status is derived, never remembered
 
@@ -71,6 +78,94 @@ the association, that a snapshot should be taken first, and if the
 lamp is already degraded, so a pre-existing miss count is not later
 blamed on the switch. Preflight from a non-home state is blocked,
 and the not-yet-implemented switch is always listed as a blocker.
+
+## First-start preflight: Field prerequisites
+
+`preflight --first-start` (2026-12-26, Aaron approved) adds the
+Field first-start checklist to the normal preflight report, in
+both human and `--json` form (`first_start` key, plus
+`framebuffer_handoff`). It is read-only: no sudo, no service
+commands, no monitor mode, no lamp commands. Each check is
+`pass` / `fail` / `warn` / `unknown` with a plain human reason;
+blockers make `field_ready` false and the CLI exit `1`. The
+switch itself stays unimplemented (`ready` / `switch_implemented`
+unchanged), so field-ready means prerequisites met, nothing more.
+
+Checks, in order:
+
+- `wlan1_present`: a second wifi adapter exists, so `wlan0` stays
+  the home client. No `wlan1` is a blocker. Already-monitor
+  `wlan1` warns.
+- `pwn_config_readable`: `/etc/pwnagotchi/config.toml` read and
+  summarised. Unreadable (on the live Pi it is root-only, so an
+  unprivileged run gets permission denied), missing, or invalid
+  TOML is `unknown`/blocked with the reason, and every
+  config-derived check below reports unknown instead of guessing.
+  Secret values are never printed: the web password is reduced to
+  presence, length, and is-default; the username to is-default.
+- `display_waveshare35lcd_rotation0`: `ui.display.type` is
+  `waveshare35lcd`, rotation `0`, not disabled, so Pwnagotchi
+  drives the ili9486 480x320 TFT landscape.
+- `manual_mode_flag`: `/etc/pwnagotchi/.ragnar-manual-mode`
+  present, so Pwnagotchi cannot auto-start on boot. A parent
+  directory that cannot be traversed is `unknown`, not absent.
+- `pairing_state`: `allow_pwnagotchlink_pairing` (legacy
+  `allow_pairing` fallback) disarmed passes. Armed pairing is
+  always reported as a warning, and field-ready additionally
+  requires `--pairing-session` on the command line, so pairing is
+  never left armed by accident. Disarm it right after pairing.
+- `local_mode` / `plugin_enabled`: warnings only. `local_mode`
+  must be a real TOML boolean `true` for local-only operation.
+- `whitelist_home_ssid` / `whitelist_home_bssid`: `main.whitelist`
+  contains the home SSID (default: the current managed SSID) and
+  the verified home BSSID `de:36:0c:fd:53:50` (MAC-prefix entries
+  count; `--expect-ssid` / `--expect-bssid` override). The draft
+  gateway MAC `de:36:0c:fd:53:51` is a warning-only extra.
+- `web_password_set`: present, non-default, at least 8 chars
+  (presence/length only). `ui.web.auth = false` is called out.
+- `dependencies_required` / `dependencies_optional`: `flask`,
+  `flask_wtf`, `tomlkit`, `cryptography` importable (checked with
+  `find_spec`, nothing imported); missing `scapy` only warns.
+- `handshakes_dir`: exists (path from `--handshakes-dir`, else
+  plugin `handshakes_dir`, else `bettercap.handshakes`, else
+  `/etc/pwnagotchi/handshakes`). Missing/unknown blocks; present
+  but not writable by the invoking user warns, because the
+  services run as root and only a root check can confirm.
+- `lamp_baseline_recorded`: `status.json` present with a fresh
+  heartbeat, recording misses/reachable/error as the pre-Field
+  baseline. Misses or unreachable warn (pre-existing, for example
+  the lamp moved on 2026-12-26) and never block by themselves;
+  a missing or stale baseline blocks, because restore would have
+  nothing to verify against.
+
+Expected live verdict until the blockers are fixed: blocked, no
+`wlan1` adapter, config/manual-flag/handshakes unverifiable
+without root, and the BSSID whitelist entry unapplied/unverified.
+Parent/root steps to clear those are listed under Tests below.
+
+## Framebuffer handoff: dry-run plan
+
+`handoff --dry-run` (also embedded in `--first-start` output)
+prints the ordered plan for handing `/dev/fb0` between the Ragnar
+portrait renderer and Pwnagotchi. Every step is data only
+(`executed: false`, `result: dry_run`), the future `systemctl`
+argv is recorded for review, and the probe runner still refuses
+to run any of it. `handoff` without `--dry-run` is refused.
+
+1. verify fb device (ili9486drmfb, 480,320) and snapshot Home state
+2. verify Ragnar is the fb0 owner, pwnagotchi/bettercap inactive
+3. stop `ragnar.service`, verify fb0 released
+4. start `bettercap.service`, then `pwnagotchi.service`
+   (confirm the launcher does not double-start bettercap first)
+5. verify Pwnagotchi owns fb0 landscape and `wlan1`, not `wlan0`,
+   is the monitor radio
+6. manual Field session (pairing only in a declared session)
+7. stop `pwnagotchi.service`, then `bettercap.service`, verify
+   fb0 released
+8. start `ragnar.service` (its `ExecStartPre` also stops
+   pwnagotchi/bettercap, a restore backstop)
+9. verify Ragnar owns fb0, run restore checks against the
+   pre-Field lamp baseline, manual Alexa round-trip
 
 ## Snapshot
 
@@ -142,4 +237,25 @@ output, temp `status.json`/`resolv.conf`, snapshot writes under
 preflight Alexa warning, snapshot dry-run vs `--confirm`
 permissions, TODO gates in all flag combinations, restore dry-run
 simulation with pass/fail checks, and a source scan proving no
-mutating commands exist in the module.
+mutating commands can run (the handoff plan's future argv is inert
+data and the runner refuses it). First-start coverage: all-ready
+with lamp misses as a warning, the live blocked mirror (no
+`wlan1`, unreadable config), pairing armed with and without
+`--pairing-session`, display/whitelist/password blockers with the
+password value asserted absent from every report, dependency and
+handshakes/manual-flag failures, stale/missing lamp baseline,
+config state classification, MAC-prefix whitelist entries, and
+handoff step ordering with zero probe calls. Tests never start
+Pwnagotchi/bettercap, never enter monitor mode, and never send
+lamp commands.
+
+Parent/root steps the first-start report will ask for until done:
+confirm `/etc/pwnagotchi/.ragnar-manual-mode` exists, apply the
+reviewed whitelist draft (home SSID + BSSID) to
+`/etc/pwnagotchi/config.toml`, confirm display
+`waveshare35lcd` rotation `0`, pairing disarmed outside a pairing
+session, a non-default web password, and that
+`/etc/pwnagotchi/handshakes` exists and is root-writable, then
+re-run `preflight --first-start` as a user who can read the
+config (or verify those items by hand). The remaining hardware
+blocker is a `wlan1` adapter.
