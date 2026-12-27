@@ -521,6 +521,14 @@ def lamp_status():
         load = [round(x, 2) for x in os.getloadavg()]
     except Exception:
         pass
+    # Status v2 (matter-lamp hub/lamp-state.mjs): flatten the additive
+    # fields so web/TFT readers do not have to dig through bridge_status.
+    # All default to None on a v1 status.json, so old bridges still work.
+    # rssi_dbm is already null once the bridge ages a sample out; the
+    # stale/last/median fields below keep that from reading as "no data"
+    # or, worse, as a fresh measurement.
+    _bs = bridge_status if isinstance(bridge_status, dict) else {}
+    _rssi = _bs.get('rssi') if isinstance(_bs.get('rssi'), dict) else {}
     return jsonify({
         'running': running,
         'container_status': container_status,
@@ -530,11 +538,31 @@ def lamp_status():
         'last_result': last_result,
         'data_mtime': data_mtime,
         'bt_connected': bt_connected,
-        'rssi_dbm': ((bridge_status or {}).get('rssi') or {}).get('dbm'),
-        'rssi_quality': ((bridge_status or {}).get('rssi') or {}).get('quality'),
-        'rssi_at': ((bridge_status or {}).get('rssi') or {}).get('at'),
-        'rssi_min_dbm': ((bridge_status or {}).get('rssi') or {}).get('min_dbm'),
-        'rssi_max_dbm': ((bridge_status or {}).get('rssi') or {}).get('max_dbm'),
+        'rssi_dbm': _rssi.get('dbm'),
+        'rssi_quality': _rssi.get('quality'),
+        'rssi_at': _rssi.get('at'),
+        'rssi_min_dbm': _rssi.get('min_dbm'),
+        'rssi_max_dbm': _rssi.get('max_dbm'),
+        'rssi_stale': _rssi.get('stale'),
+        'rssi_age_s': _rssi.get('rssi_age_s'),
+        'rssi_last_dbm': _rssi.get('last_dbm'),
+        'rssi_median_dbm': _rssi.get('median_dbm'),
+        'rssi_p10_dbm': _rssi.get('p10_dbm'),
+        'rssi_sample_count': _rssi.get('sample_count'),
+        'schema_version': _bs.get('schema_version'),
+        'heartbeat_at': _bs.get('heartbeat_at'),
+        'queue_depth': _bs.get('queue_depth'),
+        'queue_running': _bs.get('queue_running'),
+        'worker_starts': _bs.get('worker_starts'),
+        'worker_restarts': _bs.get('worker_restarts'),
+        'last_scan_at': _bs.get('last_scan_at'),
+        'last_seen_at': _bs.get('last_seen_at'),
+        'consecutive_misses': _bs.get('consecutive_misses'),
+        'scan_hits': _bs.get('scan_hits'),
+        'scan_misses': _bs.get('scan_misses'),
+        'error_class': _bs.get('error_class'),
+        'last_error_at': _bs.get('last_error_at'),
+        'desired': _bs.get('desired'),
         'pi_temp_c': pi_temp_c,
         'load': load,
         'bridge_status': bridge_status,
@@ -11376,6 +11404,10 @@ def _no_store(resp):
 _GZIP_TYPES = ('.html', '.js', '.css', '.svg', '.json')
 _gzip_cache = {}          # path -> (mtime_ns, size, compressed bytes)
 _gzip_cache_lock = threading.Lock()
+# Content-hashed build assets (scripts/build_web_assets.py): the hash in the
+# filename is the version, so they can be cached forever.
+_HASHED_ASSET_RE = re.compile(r'\.[0-9a-f]{12}\.min\.(?:js|css)$')
+_IMMUTABLE_CACHE = 'public, max-age=31536000, immutable'
 
 
 def _send_web(filename):
@@ -11384,14 +11416,22 @@ def _send_web(filename):
     The dashboard's own files are about 4.6 MB, and 1 MB compressed.
     """
     path = safe_join(app.root_path, 'web', filename)
+    hashed = bool(_HASHED_ASSET_RE.search(filename or ''))
+
+    def _plain():
+        resp = make_response(send_from_directory('web', filename))
+        if hashed:
+            resp.headers['Cache-Control'] = _IMMUTABLE_CACHE
+        return resp
+
     wants_gzip = ('gzip' in (request.headers.get('Accept-Encoding') or '').lower()
                   and 'Range' not in request.headers)
     if not (wants_gzip and path and path.endswith(_GZIP_TYPES)):
-        return make_response(send_from_directory('web', filename))
+        return _plain()
     try:
         st = os.stat(path)
         if not _stat.S_ISREG(st.st_mode) or st.st_size < 1024:
-            return make_response(send_from_directory('web', filename))
+            return _plain()
         with _gzip_cache_lock:
             hit = _gzip_cache.get(path)
             if not hit or hit[:2] != (st.st_mtime_ns, st.st_size):
@@ -11399,12 +11439,12 @@ def _send_web(filename):
                     hit = (st.st_mtime_ns, st.st_size, gzip.compress(fh.read(), 6))
                 _gzip_cache[path] = hit
     except OSError:
-        return make_response(send_from_directory('web', filename))
+        return _plain()
     mimetype = mimetypes.guess_type(path)[0] or 'application/octet-stream'
     resp = Response(hit[2], mimetype=mimetype)
     resp.headers['Content-Encoding'] = 'gzip'
     resp.headers['Vary'] = 'Accept-Encoding'
-    resp.headers['Cache-Control'] = 'no-cache'
+    resp.headers['Cache-Control'] = _IMMUTABLE_CACHE if hashed else 'no-cache'
     resp.last_modified = st.st_mtime
     resp.set_etag(f'{st.st_mtime_ns:x}-{st.st_size:x}-gz')
     return resp.make_conditional(request)

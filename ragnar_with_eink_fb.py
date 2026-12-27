@@ -18,7 +18,10 @@ preview `scripts/ragnar_dash_preview.py` draws exactly what the glass shows):
   - Pages: Dashboard → Network → System. Next page = tap the touchscreen,
     a button from GPIO 13 (KEY3 in Ragnar's 4-key layout) to GND, or
     `touch /tmp/ragnar-fb-next-page`. Back to Dashboard after
-    `fb_page_timeout_s` (60 s; 0 = stay). GPIO 5 (KEY1 / Pwnagotchi swap)
+    per-page dwell (Network/System 30 s, Lamp 120 s; `fb_page_timeout_s`
+    overrides Network/System, 0 = stay). Dashboard goes ambient
+    (sensitive counters redacted) after 30 s idle; first tap wakes the
+    owner view without changing page. GPIO 5 (KEY1 / Pwnagotchi swap)
     and 6 are never used. Keys: `fb_page_key_gpio` (-1 = off), `fb_page_touch`.
   - Orientation from Ragnar's own `screen_reversed` (Config → Display → Flip
     Display Output): 0 landscape (default), 180 upside down, 90/270 portrait
@@ -56,7 +59,7 @@ if _RAGNAR_ROOT not in sys.path:
 os.chdir(_RAGNAR_ROOT)
 
 from comment import Commentaireia
-from display import Display, handle_exit_display
+from display import Display, handle_exit_display, mirror_screen_png
 from env_manager import load_env
 from init_shared import shared_data
 from logger import Logger
@@ -66,7 +69,7 @@ from wifi_manager import WiFiManager
 
 import ragnar_fb_extras as fx
 
-logger = Logger(name="ragnar-eink-fb", level=logging.DEBUG)
+logger = Logger(name="ragnar-eink-fb", level=logging.INFO)
 
 FB_PATH = "/dev/fb0"
 FB_SYS_SIZE = "/sys/class/graphics/fb0/virtual_size"
@@ -350,7 +353,8 @@ def _describe_status_chip(raw: str):
 
 
 # Page state, facts and inputs for the dashboard layout (see ragnar_fb_extras).
-_PAGES = fx.PageCycler(timeout_s=fx.DEFAULT_PAGE_TIMEOUT)
+_PAGES = fx.PageCycler()  # Network/System 30 s, Lamp 120 s, Dashboard stays
+_AMBIENT = fx.AmbientController()  # Dashboard redacts after 30 s idle
 _FACTS = fx.FactsCache(
     fetchers={
         "network": fx.network_facts,
@@ -379,12 +383,19 @@ def _invalidate_frame() -> None:
 
 
 def _next_page(source: str = "key") -> None:
-    # First tap while dimmed only wakes; it must not also change page.
-    if _DIM.note_activity():
+    # First tap while dimmed and/or ambient only wakes (brightness and/or
+    # owner view); it must not also change page. Both controllers always
+    # record the activity so one tap can wake both.
+    dim_wake = _DIM.note_activity()
+    ambient_wake = _AMBIENT.note_activity()
+    if dim_wake or ambient_wake:
         _invalidate_frame()
-        logger.info(f"fb wake ({source}); page unchanged ({_PAGES.current()})")
+        logger.info(
+            f"fb wake ({source}, dim={dim_wake}, owner={ambient_wake}); "
+            f"page unchanged ({_PAGES.current()})")
         return
     page = _PAGES.next()
+    _FACTS.refresh_for_page(page)  # page entry: fresh facts for that page
     logger.info(f"fb page → {page} ({source})")
 
 
@@ -392,15 +403,18 @@ def _start_page_inputs() -> None:
     """Touch tap and/or a GPIO button advance the page."""
     global _GPIO_KEY
     cfg = getattr(shared_data, "config", None) or {}
-    global _DIM
+    global _DIM, _AMBIENT
     _DIM = fx.DimController.from_config(cfg)
+    _AMBIENT = fx.AmbientController.from_config(cfg)
     logger.info(
         f"fb dim: idle {_DIM.idle_s:.0f}s factor {_DIM.factor} "
         f"night_dim={_DIM.night_dim} (pixel scaling; GPIO22 untouched)")
-    try:
-        _PAGES.timeout_s = float(cfg.get(fx.CFG_PAGE_TIMEOUT, fx.DEFAULT_PAGE_TIMEOUT) or 0)
-    except (TypeError, ValueError):
-        _PAGES.timeout_s = fx.DEFAULT_PAGE_TIMEOUT
+    if fx.CFG_PAGE_TIMEOUT in cfg:
+        _PAGES.set_timeout_s(cfg.get(fx.CFG_PAGE_TIMEOUT))
+    logger.info(
+        f"fb pages: network/system dwell {_PAGES.timeout_for(fx.PAGE_NETWORK):.0f}s, "
+        f"lamp {_PAGES.timeout_for(fx.PAGE_LAMP):.0f}s, "
+        f"ambient after {_AMBIENT.idle_s:.0f}s idle")
     if cfg.get(fx.CFG_PAGE_TOUCH, True):
         fx.TouchTapListener(lambda: _next_page("touch"), stop_event=_INPUT_STOP, log=logger).start()
     try:
@@ -497,7 +511,14 @@ def _patch_photopainter_dashboard_layout() -> None:
 
     def _render_main_pp_dashboard(self, image, draw, W, H):
         page = _PAGES.current()
-        key = fx.paint_key(self, page, W, H, facts_cache=_FACTS)
+        # Page entry by auto-return (tap entry refreshes in _next_page):
+        # force-refresh exactly the facts the new page draws.
+        if getattr(shared_data, "fb_last_page_seq", None) != _PAGES.seq:
+            shared_data.fb_last_page_seq = _PAGES.seq
+            _FACTS.refresh_for_page(page)
+        ambient = page == fx.PAGE_DASHBOARD and _AMBIENT.is_ambient()
+        shared_data.fb_ambient = ambient
+        key = fx.paint_key(self, page, W, H, facts_cache=_FACTS, ambient=ambient)
         cached = getattr(shared_data, "fb_cached_frame", None)
         if (
             key == getattr(shared_data, "fb_paint_key", object())
@@ -508,7 +529,7 @@ def _patch_photopainter_dashboard_layout() -> None:
             image.paste(cached, (0, 0))
             shared_data.fb_paint_unchanged = True
             return
-        fx.render_page(self, page, image, draw, W, H, facts_cache=_FACTS)
+        fx.render_page(self, page, image, draw, W, H, facts_cache=_FACTS, ambient=ambient)
         try:
             shared_data.fb_cached_frame = image.copy()
         except Exception:
@@ -1186,7 +1207,8 @@ class Fb0EPDHelper:
                 a = _Image.new("L", rgb.size, 0)
                 packed = _Image.merge("RGBA", (r, g, b, a)).tobytes()
 
-            # Deduplicate identical frames (covers upstream's double display_partial).
+            # Deduplicate identical frames (single blit upstream; this is
+            # the safety net for error/stopped frames re-offered as-is).
             if packed == self._last_packed:
                 self._heartbeat()
                 return
@@ -1353,7 +1375,9 @@ def _draw_stopped_frame() -> None:
         img = fx.render_stopped_frame(size, fontdir=getattr(shared_data, "fontdir", None))
         helper.display_full(img)
         try:
-            img.save(os.path.join(shared_data.webdir, "screen.png"))
+            # Final frame: force past the mirror throttle, still no fsync.
+            mirror_screen_png(img, os.path.join(shared_data.webdir, "screen.png"),
+                              force=True)
         except Exception:
             pass
     except Exception as exc:

@@ -30,9 +30,25 @@ def test_wrapper_parses_and_defaults_to_the_web_keyboard():
     assert 'if [[ "$OSK_OS" -eq 1 ]]; then' in w            # own-X mode
 
 
-@pytest.mark.parametrize("page", ["index_modern.html", "login.html", "wifi_config.html"])
+@pytest.mark.parametrize("page", ["login.html", "wifi_config.html"])
 def test_kiosk_pages_load_the_keyboard(page):
     assert "/web/scripts/kiosk_keyboard.js" in _read(os.path.join(ROOT, "web", page))
+
+
+def test_dashboard_lazy_loads_hashed_keyboard():
+    """index_modern.html no longer eager-loads the keyboard with a script
+    tag; ragnar_modern.js lazy-loads the content-hashed bundle only when
+    the keyboard would enable itself (?osk=1, or kiosk + touch)."""
+    index = _read(os.path.join(ROOT, "web", "index_modern.html"))
+    assert "kiosk_keyboard" not in index
+    js = _read(os.path.join(ROOT, "web", "scripts", "ragnar_modern.js"))
+    m = re.search(r"keyboard:\s*'/assets/(kiosk_keyboard\.[0-9a-f]+\.min\.js)'", js)
+    assert m, "lazy hashed keyboard reference missing from _LAZY_ASSETS"
+    assert os.path.isfile(os.path.join(ROOT, "web", "assets", m.group(1))), \
+        "hashed keyboard bundle missing; rerun scripts/build_web_assets.py"
+    assert "_maybeLoadKioskKeyboard" in js
+    assert "osk === '1' || (kiosk && osk !== '0' && touch)" in js
+    assert "_loadScriptOnce(_LAZY_ASSETS.keyboard)" in js
 
 
 def test_terminal_hook_exists():

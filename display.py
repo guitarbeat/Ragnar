@@ -22,6 +22,8 @@ import logging
 import random
 import sys
 import csv
+import hashlib
+import io
 import math
 from PIL import Image, ImageDraw, ImageFont
 from init_shared import shared_data  
@@ -113,7 +115,7 @@ def _apply_web_rotation(image, rotation):
         return image.transpose(Image.Transpose.ROTATE_180)
     return image
 
-logger = Logger(name="display.py", level=logging.DEBUG)
+logger = Logger(name="display.py", level=logging.INFO)
 
 # Import button listener (only functional on Pi with GPIO)
 try:
@@ -226,6 +228,277 @@ def make_error_image(size, message, rgb=True):
     return img
 
 
+
+class ScreenPngMirror:
+    """Throttled web ``screen.png`` mirror: RAM first, SD at most every 5 s.
+
+    The old loop PNG-encoded the frame and fsynced it to the SD card on
+    every render tick (~1 s), even when the frame was byte-identical.
+    Now: an unchanged frame (blake2b of the pixels, ~2 ms at 320x480 vs
+    ~29 ms to encode) is skipped entirely; a changed frame is encoded at
+    most once per ``min_interval_s`` and written to tmpfs
+    (/dev/shm/ragnar-screen.png) plus copied to the web path the UI reads,
+    both via tmp-file + os.replace so a reader never sees a torn PNG, and
+    never fsynced (a preview frame is not worth an SD flush). A change
+    that arrives inside the interval is kept pending and written by the
+    next offer after the interval, so the mirror always settles on the
+    latest frame instead of dropping it. ``force=True`` is for the final
+    stopped frame. Counters in ``stats`` make the write rate measurable.
+    """
+
+    MIN_INTERVAL_S = 5.0
+    RAM_PATH = "/dev/shm/ragnar-screen.png"
+
+    def __init__(self, web_path=None, ram_path=None, min_interval_s=None, clock=time.monotonic):
+        self.web_path = web_path
+        self.ram_path = self.RAM_PATH if ram_path is None else ram_path
+        self.min_interval_s = self.MIN_INTERVAL_S if min_interval_s is None else float(min_interval_s)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._written_hash = None
+        self._written_path = None
+        self._last_write_at = None
+        self._pending = None  # (image copy, digest, web_path)
+        self.stats = {"offered": 0, "unchanged_skipped": 0, "throttled": 0,
+                      "writes": 0, "bytes_written": 0, "encodes": 0}
+
+    @staticmethod
+    def frame_hash(image):
+        h = hashlib.blake2b(digest_size=16)
+        h.update(str(getattr(image, "mode", "")).encode())
+        h.update(repr(getattr(image, "size", ())).encode())
+        h.update(image.tobytes())
+        return h.digest()
+
+    def offer(self, image, web_path=None, force=False, now=None):
+        """Offer a frame; True only when a PNG was actually written."""
+        if image is None:
+            return False
+        web_path = web_path or self.web_path
+        now = self._clock() if now is None else now
+        digest = self.frame_hash(image)
+        with self._lock:
+            self.stats["offered"] += 1
+            if digest == self._written_hash and web_path == self._written_path:
+                self.stats["unchanged_skipped"] += 1
+                self._pending = None
+                return False
+            if (not force and self._last_write_at is not None
+                    and now - self._last_write_at < self.min_interval_s):
+                self.stats["throttled"] += 1
+                try:
+                    self._pending = (image.copy(), digest, web_path)
+                except Exception:
+                    self._pending = None
+                return False
+            return self._write_locked(image, digest, web_path, now)
+
+    def flush_pending(self, now=None):
+        now = self._clock() if now is None else now
+        with self._lock:
+            if self._pending is None:
+                return False
+            if (self._last_write_at is not None
+                    and now - self._last_write_at < self.min_interval_s):
+                return False
+            image, digest, web_path = self._pending
+            return self._write_locked(image, digest, web_path, now)
+
+    def _write_locked(self, image, digest, web_path, now):
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        data = buf.getvalue()
+        self.stats["encodes"] += 1
+        wrote = False
+        for path in (self.ram_path, web_path):
+            if not path:
+                continue
+            if path == web_path and self.ram_path and os.path.realpath(path) == os.path.realpath(self.ram_path):
+                continue  # web path is a symlink to the RAM file: one write
+            try:
+                directory = os.path.dirname(os.path.abspath(path))
+                os.makedirs(directory, exist_ok=True)
+                tmp = os.path.join(directory, ".screen.png.tmp")
+                with open(tmp, "wb") as fh:
+                    fh.write(data)  # no fsync: preview, not a record
+                os.replace(tmp, path)
+                wrote = True
+            except OSError:
+                continue
+        if wrote:
+            self._written_hash = digest
+            self._written_path = web_path
+            self._last_write_at = now
+            self._pending = None
+            self.stats["writes"] += 1
+            self.stats["bytes_written"] += len(data)
+        return wrote
+
+
+_SCREEN_MIRRORS = {}
+_SCREEN_MIRRORS_LOCK = threading.Lock()
+
+
+def mirror_screen_png(image, web_path, force=False):
+    """Process-wide mirror per web path (display loop + stopped frame)."""
+    with _SCREEN_MIRRORS_LOCK:
+        mirror = _SCREEN_MIRRORS.get(web_path)
+        if mirror is None:
+            mirror = ScreenPngMirror(web_path=web_path)
+            _SCREEN_MIRRORS[web_path] = mirror
+    return mirror.offer(image, web_path=web_path, force=force)
+
+
+
+# ---------------------------------------------------------------- housekeeping
+# Idle housekeeping must not import pandas (~40 MB, seconds of CPU on a Pi)
+# or spawn a handful of subprocesses every 5 s. Everything below is stdlib
+# csv + /proc + /sys, gated by mtime/size signatures and cadences in
+# Display.update_shared_data / update_vuln_count.
+
+def _safe_int(value):
+    try:
+        return int(float(str(value).strip()))
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
+
+def _file_signature(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _read_csv_dicts(path):
+    """CSV rows as dicts via stdlib csv; [] for missing/empty/header-only."""
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+            return [row for row in csv.DictReader(fh) if row]
+    except OSError:
+        return []
+
+
+def _count_csv_data_rows(path):
+    """Data rows (header excluded) via stdlib csv; 0 for empty/missing."""
+    try:
+        with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+            rows = sum(1 for row in csv.reader(fh) if row)
+        return max(0, rows - 1)
+    except OSError:
+        return 0
+
+
+def _count_files(root, skip_pycache=False):
+    """Recursive file count via scandir (no os.walk list building)."""
+    total = 0
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not (skip_pycache and entry.name == "__pycache__"):
+                                stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += 1
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def _read_text(path, default=""):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return default
+
+
+def _proc_wireless_dbm(iface, text=None):
+    """RSSI dBm for iface from /proc/net/wireless, or None."""
+    if text is None:
+        text = _read_text("/proc/net/wireless")
+    for line in text.splitlines()[2:]:
+        parts = line.replace(":", " ").split()
+        if len(parts) >= 4 and parts[0] == iface:
+            try:
+                dbm = int(float(parts[3].rstrip(".")))
+            except ValueError:
+                return None
+            return dbm if dbm <= 0 else None  # >0 is a 0..70 quality, not dBm
+    return None
+
+
+def _default_route_iface(text=None):
+    """Interface carrying the default route, from /proc/net/route."""
+    if text is None:
+        text = _read_text("/proc/net/route")
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "00000000":
+            return parts[0]
+    return None
+
+
+def _iface_up(iface, sys_root="/sys/class/net"):
+    if not iface:
+        return False
+    state = _read_text(os.path.join(sys_root, iface, "operstate")).strip().lower()
+    if state:
+        return state == "up"
+    return _read_text(os.path.join(sys_root, iface, "carrier")).strip() == "1"
+
+
+def _iface_ipv4(iface):
+    """IPv4 address of iface via ioctl (no `ip addr` subprocess), or None."""
+    if not iface:
+        return None
+    try:
+        import fcntl
+        import socket
+        import struct
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            packed = fcntl.ioctl(sock.fileno(), 0x8915,  # SIOCGIFADDR
+                                 struct.pack("256s", iface[:15].encode()))
+            return socket.inet_ntoa(packed[20:24])
+        finally:
+            sock.close()
+    except Exception:
+        return None
+
+
+def _process_running(name, proc_root="/proc"):
+    """True if a process with this comm exists (no pgrep subprocess)."""
+    try:
+        pids = os.listdir(proc_root)
+    except OSError:
+        return False
+    for pid in pids:
+        if pid.isdigit() and _read_text(os.path.join(proc_root, pid, "comm")).strip() == name:
+            return True
+    return False
+
+
+def _arp_neighbours(iface, text=None):
+    """Count complete ARP neighbours on iface from /proc/net/arp."""
+    if text is None:
+        text = _read_text("/proc/net/arp")
+    count = 0
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        # IP, HW type, flags, MAC, mask, device; flags 0x0 = incomplete
+        if len(parts) >= 6 and parts[5] == iface and parts[2] != "0x0":
+            count += 1
+    return count
+
+
 class Display:
     def __init__(self, shared_data):
         """Initialize the display and start the main image and shared data update threads."""
@@ -313,6 +586,37 @@ class Display:
             self.button_listener = EPDButtonListener(shared_data)
             self.button_listener.start()
 
+    def _mirror_screen_png(self, web_img, force=False):
+        """Offer a frame to the throttled screen.png mirror (see ScreenPngMirror)."""
+        try:
+            web_path = os.path.join(self.shared_data.webdir, "screen.png")
+            wrote = mirror_screen_png(web_img, web_path, force=force)
+            mirror = _SCREEN_MIRRORS.get(web_path)
+            if mirror is not None:
+                self.shared_data.screen_png_stats = mirror.stats
+            return wrote
+        except Exception:
+            return False
+
+    def _battery_reading_cached(self):
+        """(level_pct, charging) or (None, None); hourly probe, 60 s reads."""
+        now = time.monotonic()
+        at, value = getattr(self, "_battery_cache", (None, (None, None)))
+        ttl = 60.0 if value[0] is not None else 3600.0
+        if at is not None and now - at < ttl:
+            return value
+        value = (None, None)
+        try:
+            source = battery_source(self.shared_data)
+            if source is not None:
+                level = source.get_battery_level()
+                if level is not None:
+                    value = (float(level), bool(source.is_charging()))
+        except Exception:
+            value = (None, None)
+        self._battery_cache = (now, value)
+        return value
+
     def get_frise_position(self):
         """Get the frise position based on the display type."""
         display_type = self.config.get("epd_type", "default")
@@ -350,209 +654,178 @@ class Display:
     def get_open_files(self):
         """Get the number of open FD files on the system."""
         try:
-            open_files = len(glob.glob('/proc/*/fd/*'))
+            open_files = sum(
+                len(os.listdir(f"/proc/{pid}/fd"))
+                for pid in os.listdir("/proc") if pid.isdigit()
+                if os.path.isdir(f"/proc/{pid}/fd"))
             logger.debug(f"FD : {open_files}")
             return open_files
         except Exception as e:
             logger.error(f"Error getting open files: {e}")
             return None
         
+    # Housekeeping cadences (seconds). The scheduler ticks every 5 s;
+    # expensive counters/walks/subprocess checks run far less often and
+    # file reads are mtime-gated, so an idle Pi does almost no work here.
+    _HK_COUNTER_TTL_S = 60.0
+    _HK_WIFI_TTL_S = 15.0
+
+    def _hk_cache(self):
+        cache = getattr(self, "_housekeeping_cache", None)
+        if cache is None:
+            cache = {}
+            self._housekeeping_cache = cache
+        return cache
+
+    def _hk_due(self, key, ttl_s, signature=None, now=None):
+        """True (and stamp) when a housekeeping job is due.
+
+        Due when never run, when its file signature changed, or when the
+        cadence elapsed. Signature changes make counters react promptly
+        to new data without polling file contents every tick.
+        """
+        now = time.monotonic() if now is None else now
+        cache = self._hk_cache()
+        at, sig = cache.get(key, (None, None))
+        if at is None or signature != sig or now - at >= ttl_s:
+            cache[key] = (now, signature)
+            return True
+        return False
+
     def update_vuln_count(self):
-        """Update the vulnerability count on the display."""
-        import pandas as pd
+        """Vulnerability count from the summary CSV (stdlib csv, mtime-gated).
+
+        The old version imported pandas every run and, due to an indent
+        bug, only counted when CSV parsing failed. This counts unique
+        vulnerabilities for alive hosts whenever the file changes.
+        """
         with self.semaphore:
             try:
-                if not os.path.exists(self.shared_data.vuln_summary_file):
-                    df = pd.DataFrame(columns=["IP", "Hostname", "MAC Address", "Port", "Vulnerabilities"])
-                    df.to_csv(self.shared_data.vuln_summary_file, index=False)
+                path = self.shared_data.vuln_summary_file
+                if not os.path.exists(path):
+                    with open(path, "w", newline="") as fh:
+                        csv.writer(fh).writerow(
+                            ["IP", "Hostname", "MAC Address", "Port", "Vulnerabilities"])
                     self.shared_data.vulnnbr = 0
+                    self._hk_cache()["vuln_summary"] = (time.monotonic(), _file_signature(path))
                     logger.info("Vulnerability summary file created.")
-                else:
-                    # Get alive hosts from SQLite database instead of CSV
-                    try:
-                        db_stats = self.shared_data.db.get_stats()
-                        alive_hosts = self.shared_data.db.get_all_hosts()
-                        alive_macs = {
-                            h['mac'] for h in alive_hosts 
-                            if h.get('status') == 'alive' and h.get('mac') != 'STANDALONE'
-                        }
-                        logger.debug(f"Loaded {len(alive_macs)} alive MACs from database")
-                    except Exception as e:
-                        logger.warning(f"Could not get alive MACs from database: {e}")
-                        alive_macs = set()
-
-
-                    try:
-                        # Check if file is not empty and has content
-                        if os.path.getsize(self.shared_data.vuln_summary_file) > 0:
-                            with open(self.shared_data.vuln_summary_file, 'r') as file:
-                                df = pd.read_csv(file)
-                        else:
-                            logger.debug("vuln_summary file is empty, initializing with empty DataFrame")
-                            df = pd.DataFrame(columns=["IP", "Hostname", "MAC Address", "Port", "Vulnerabilities"])
-                    except (pd.errors.EmptyDataError, pd.errors.ParserError) as e:
-                        logger.warning(f"Could not parse vuln_summary file: {e}, creating new one")
-                        df = pd.DataFrame(columns=["IP", "Hostname", "MAC Address", "Port", "Vulnerabilities"])
-                        all_vulnerabilities = set()
-
-                        for index, row in df.iterrows():
-                            mac_address = row["MAC Address"]
-                            if mac_address in alive_macs and mac_address != "STANDALONE":
-                                vulnerabilities = row["Vulnerabilities"]
-                                if pd.isna(vulnerabilities) or not isinstance(vulnerabilities, str):
-                                    continue
-
-                                if vulnerabilities and isinstance(vulnerabilities, str):
-                                    all_vulnerabilities.update(vulnerabilities.split("; "))
-
-                        self.shared_data.vulnnbr = len(all_vulnerabilities)
-                        logger.debug(f"Updated vulnerabilities count: {self.shared_data.vulnnbr}")
-
-                    if os.path.exists(self.shared_data.livestatusfile):
-                        try:
-                            # Check if file is not empty and has content
-                            if os.path.getsize(self.shared_data.livestatusfile) > 0:
-                                with open(self.shared_data.livestatusfile, 'r+') as livestatus_file:
-                                    livestatus_df = pd.read_csv(livestatus_file)
-                                    if not livestatus_df.empty:
-                                        livestatus_df.loc[0, 'Vulnerabilities Count'] = self.shared_data.vulnnbr
-                                        livestatus_df.to_csv(self.shared_data.livestatusfile, index=False)
-                                        logger.debug(f"Updated livestatusfile with vulnerability count: {self.shared_data.vulnnbr}")
-                            else:
-                                logger.debug("livestatus file is empty, skipping update")
-                        except (pd.errors.EmptyDataError, pd.errors.ParserError) as e:
-                            logger.warning(f"Could not parse livestatus file: {e}")
-                    else:
-                        logger.error(f"Livestatusfile {self.shared_data.livestatusfile} does not exist.")
+                    return
+                if not self._hk_due("vuln_summary", 300.0, _file_signature(path)):
+                    return
+                try:
+                    alive_macs = {
+                        h["mac"] for h in self.shared_data.db.get_all_hosts()
+                        if h.get("status") == "alive" and h.get("mac") != "STANDALONE"
+                    }
+                except Exception as e:
+                    logger.warning(f"Could not get alive MACs from database: {e}")
+                    alive_macs = set()
+                vulnerabilities = set()
+                for row in _read_csv_dicts(path):
+                    mac = (row.get("MAC Address") or "").strip()
+                    if mac in alive_macs and mac != "STANDALONE":
+                        text = row.get("Vulnerabilities") or ""
+                        if isinstance(text, str) and text.strip():
+                            vulnerabilities.update(
+                                v.strip() for v in text.split(";") if v.strip())
+                self.shared_data.vulnnbr = len(vulnerabilities)
+                self._vuln_count_seen = True
+                logger.debug(f"Updated vulnerabilities count: {self.shared_data.vulnnbr}")
+                self._persist_vuln_count_to_livestatus()
             except Exception as e:
                 logger.error(f"An error occurred in update_vuln_count: {e}")
 
+    def _persist_vuln_count_to_livestatus(self):
+        """Write vulnnbr into livestatus.csv, only when it actually changed."""
+        path = self.shared_data.livestatusfile
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        try:
+            with open(path, newline="", encoding="utf-8", errors="replace") as fh:
+                reader = csv.DictReader(fh)
+                fields = reader.fieldnames or []
+                rows = list(reader)
+            if not rows or "Vulnerabilities Count" not in fields:
+                return
+            if _safe_int(rows[0].get("Vulnerabilities Count")) == int(self.shared_data.vulnnbr):
+                return
+            rows[0]["Vulnerabilities Count"] = int(self.shared_data.vulnnbr)
+            with open(path, "w", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+        except OSError as e:
+            logger.debug(f"Could not persist vuln count to livestatus: {e}")
+
     def update_shared_data(self):
-        """Update the shared data with the latest system information."""
-        import pandas as pd
+        """Update shared counters/status. Stdlib csv, mtime gates, cadences.
+
+        No pandas import at idle (it was imported on every 5 s tick), no
+        directory walks or Wi-Fi subprocesses on every tick: livestatus and
+        cracked-password CSVs are re-read only when their mtime/size
+        changes, file-count walks run at most once a minute (sooner if the
+        top directory changes), and the Wi-Fi/AP/USB checks run at most
+        every 15 s from /proc + /sys where possible.
+        """
         with self.semaphore:
             try:
-                # Create livestatus file if it doesn't exist
-                if not os.path.exists(self.shared_data.livestatusfile):
-                    logger.info(f"Creating missing livestatus file: {self.shared_data.livestatusfile}")
-                    self.shared_data.create_livestatusfile()
-                
-                try:
-                    # Check if file is not empty and has content
-                    if os.path.getsize(self.shared_data.livestatusfile) > 0:
-                        with open(self.shared_data.livestatusfile, 'r') as file:
-                            livestatus_df = pd.read_csv(file)
-                    else:
-                        logger.warning("Livestatus file is empty, recreating it")
-                        self.shared_data.create_livestatusfile()
-                        with open(self.shared_data.livestatusfile, 'r') as file:
-                            livestatus_df = pd.read_csv(file)
-                except (pd.errors.EmptyDataError, pd.errors.ParserError) as e:
-                    logger.warning(f"Could not parse livestatus file: {e}, recreating it")
-                    self.shared_data.create_livestatusfile()
-                    with open(self.shared_data.livestatusfile, 'r') as file:
-                        livestatus_df = pd.read_csv(file)
+                sd = self.shared_data
+                if not os.path.exists(sd.livestatusfile):
+                    logger.info(f"Creating missing livestatus file: {sd.livestatusfile}")
+                    sd.create_livestatusfile()
+                if self._hk_due("livestatus", self._HK_COUNTER_TTL_S,
+                                _file_signature(sd.livestatusfile)):
+                    rows = _read_csv_dicts(sd.livestatusfile)
+                    if rows:
+                        row = rows[0]
+                        sd.portnbr = _safe_int(row.get("Total Open Ports"))
+                        sd.targetnbr = _safe_int(row.get("Alive Hosts Count"))
+                        sd.networkkbnbr = _safe_int(row.get("All Known Hosts Count"))
+                        # vulnnbr is owned by update_vuln_count when it has
+                        # run; livestatus is the fallback before that.
+                        if not getattr(self, "_vuln_count_seen", False):
+                            sd.vulnnbr = _safe_int(row.get("Vulnerabilities Count"))
 
-                    # Check if DataFrame is empty or has the expected columns
-                    if livestatus_df.empty:
-                        logger.warning("Livestatus file is empty, skipping data update")
-                        return
+                if self._hk_due("counters", self._HK_COUNTER_TTL_S,
+                                tuple(_file_signature(d) for d in (
+                                    sd.crackedpwddir, sd.datastolendir,
+                                    sd.zombiesdir, sd.actions_dir))):
+                    total_passwords = 0
+                    for path in glob.glob(os.path.join(sd.crackedpwddir, "*.csv")):
+                        key = ("cracked", path)
+                        cache = self._hk_cache()
+                        at, sig = cache.get(key, (None, None))
+                        count = cache.get(key + ("count",), (None, 0))[1]
+                        if sig != _file_signature(path):
+                            count = _count_csv_data_rows(path)
+                            cache[key] = (time.monotonic(), _file_signature(path))
+                            cache[key + ("count",)] = (time.monotonic(), count)
+                        total_passwords += count
+                    sd.crednbr = total_passwords
+                    sd.datanbr = _count_files(sd.datastolendir)
+                    sd.zombiesnbr = _count_files(sd.zombiesdir)
+                    sd.attacksnbr = max(0, _count_files(sd.actions_dir, skip_pycache=True) - 2)
 
-                    # Ensure required columns exist; add them with default 0 if missing
-                    required_columns = ['Total Open Ports', 'Alive Hosts Count', 'All Known Hosts Count', 'Vulnerabilities Count']
-                    for column in required_columns:
-                        if column not in livestatus_df.columns:
-                            logger.warning(f"Column '{column}' missing in livestatus file, initializing with 0")
-                            livestatus_df[column] = 0
+                sd.update_stats()
+                sd.manual_mode = self.is_manual_mode()
+                self.manual_mode_txt = "M" if sd.manual_mode else "A"
 
-                    # Check if there's at least one row
-                    if len(livestatus_df) == 0:
-                        logger.warning("Livestatus file has no data rows, skipping data update")
-                        return
-
-                    def _safe_int_from_df(df, column_name):
-                        try:
-                            value = pd.to_numeric(df[column_name].iloc[0], errors='coerce')
-                            if pd.isna(value):
-                                return 0
-                            return int(value)
-                        except Exception as e:
-                            logger.debug(f"Could not parse column '{column_name}' from livestatus file: {e}")
-                            return 0
-
-                    self.shared_data.portnbr = _safe_int_from_df(livestatus_df, 'Total Open Ports')
-                    self.shared_data.targetnbr = _safe_int_from_df(livestatus_df, 'Alive Hosts Count')
-                    self.shared_data.networkkbnbr = _safe_int_from_df(livestatus_df, 'All Known Hosts Count')
-                    self.shared_data.vulnnbr = _safe_int_from_df(livestatus_df, 'Vulnerabilities Count')
-
-                    # Persist any columns we added so other components stay in sync
-                    try:
-                        livestatus_df.to_csv(self.shared_data.livestatusfile, index=False)
-                    except Exception as e:
-                        logger.debug(f"Unable to persist normalized livestatus columns: {e}")
-
-                crackedpw_files = glob.glob(f"{self.shared_data.crackedpwddir}/*.csv")
-
-                total_passwords = 0
-                for file in crackedpw_files:
-                    try:
-                        # Check if file is not empty and has content
-                        if os.path.getsize(file) > 0:
-                            with open(file, 'r') as f:
-                                df = pd.read_csv(f, usecols=[0])
-                                if not df.empty:
-                                    total_passwords += len(df)
-                        else:
-                            logger.debug(f"Password file {file} is empty, skipping")
-                    except (pd.errors.EmptyDataError, pd.errors.ParserError) as e:
-                        logger.debug(f"Could not parse password file {file}: {e}")
-                        continue
-                    except Exception as e:
-                        logger.warning(f"Error reading password file {file}: {e}")
-                        continue
-
-                self.shared_data.crednbr = total_passwords
-
-                total_data = sum([len(files) for r, d, files in os.walk(self.shared_data.datastolendir)])
-                self.shared_data.datanbr = total_data
-
-                total_zombies = sum([len(files) for r, d, files in os.walk(self.shared_data.zombiesdir)])
-                self.shared_data.zombiesnbr = total_zombies
-                total_attacks = sum([len(files) for r, d, files in os.walk(self.shared_data.actions_dir) if not r.endswith("__pycache__")]) - 2
-
-                self.shared_data.attacksnbr = total_attacks
-
-                self.shared_data.update_stats()
-                self.shared_data.manual_mode = self.is_manual_mode()
-                if self.shared_data.manual_mode:
-                    self.manual_mode_txt = "M"
-                else:
-                    self.manual_mode_txt = "A"
-                
-                # Check WiFi connectivity with detailed logging
-                wifi_connected = self.is_wifi_connected()
-                self.shared_data.wifi_connected = wifi_connected
-                logger.info(f"[DISPLAY] WiFi status check: connected={wifi_connected}")
-
-                signal_dbm, signal_quality = self.get_wifi_signal_strength() if wifi_connected else (None, None)
-                self.shared_data.wifi_signal_dbm = signal_dbm
-                self.shared_data.wifi_signal_quality = signal_quality
-                if signal_dbm is not None:
-                    logger.debug(f"[DISPLAY] WiFi RSSI: {signal_dbm} dBm, quality={self.shared_data.wifi_signal_quality}%")
-                
-                self.shared_data.ap_mode_active = self.is_ap_mode_active()
-                self.shared_data.ap_client_count = self.get_ap_client_count() if self.shared_data.ap_mode_active else 0
-                self.shared_data.usb_active = self.is_usb_connected()
-                
-                # Update Wi-Fi/AP status text for display
-                wifi_status_text = self.get_wifi_status_text()
-                self.shared_data.ragnarstatustext2 = wifi_status_text
-                logger.info(f"[DISPLAY] WiFi status text: '{wifi_status_text}'")
-                
-                self.get_open_files()
-
-            except (FileNotFoundError, pd.errors.EmptyDataError) as e:
-                logger.error(f"Error: {e}")
+                if self._hk_due("wifi", self._HK_WIFI_TTL_S):
+                    wifi_connected = self.is_wifi_connected()
+                    sd.wifi_connected = wifi_connected
+                    signal_dbm, signal_quality = (
+                        self.get_wifi_signal_strength() if wifi_connected else (None, None))
+                    sd.wifi_signal_dbm = signal_dbm
+                    sd.wifi_signal_quality = signal_quality
+                    sd.ap_mode_active = self.is_ap_mode_active()
+                    sd.ap_client_count = self.get_ap_client_count() if sd.ap_mode_active else 0
+                    sd.usb_active = self.is_usb_connected()
+                    sd.ragnarstatustext2 = self.get_wifi_status_text()
+                    logger.debug(
+                        f"[DISPLAY] WiFi connected={wifi_connected} "
+                        f"status={sd.ragnarstatustext2!r} rssi={signal_dbm}")
+                    if logger.logger.isEnabledFor(logging.DEBUG):
+                        self.get_open_files()
             except Exception as e:
                 logger.error(f"Error updating shared data: {e}")
 
@@ -580,36 +853,36 @@ class Display:
     # # #         logger.error(f"Error checking Bluetooth connection status: {e}")
     # # #         return False
 
-    def is_wifi_connected(self):
-        """Check if WiFi is connected by checking the current SSID and network connectivity."""
+    def _wifi_ssid(self):
+        """Current SSID via one iwgetid call, cached 30 s (None if none).
+
+        SSID is the one Wi-Fi fact /proc does not carry; everything else
+        below reads /proc or /sys instead of spawning ip/iw/pgrep.
+        """
+        now = time.monotonic()
+        at, ssid = getattr(self, "_ssid_cache", (None, None))
+        if at is not None and now - at < 30.0:
+            return ssid
+        ssid = None
         try:
-            # Method 1: Try iwgetid first
-            result = subprocess.Popen(['iwgetid', '-r'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            ssid, error = result.communicate()
-            if result.returncode == 0 and ssid.strip():
-                logger.debug(f"WiFi connected via iwgetid: SSID={ssid.strip()}")
+            result = subprocess.run(["iwgetid", "-r"], capture_output=True,
+                                    text=True, timeout=2)
+            if result.returncode == 0 and result.stdout.strip():
+                ssid = result.stdout.strip()
+        except Exception:
+            pass
+        self._ssid_cache = (now, ssid)
+        return ssid
+
+    def is_wifi_connected(self):
+        """Wi-Fi up: SSID present, or iface up with an IPv4 / default route."""
+        try:
+            if self._wifi_ssid():
                 return True
-            
-            # Method 2: Check if we have an active network interface with IP
-            result = subprocess.Popen(['ip', 'route', 'get', '8.8.8.8'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            route_output, error = result.communicate()
-            if result.returncode == 0 and 'via' in route_output:
-                logger.debug(f"WiFi connected via ip route check")
+            iface = getattr(self, "_wifi_iface", "wlan0")
+            if _iface_up(iface) and _iface_ipv4(iface):
                 return True
-            
-            # Method 3: Check for wlan interface with IP
-            result = subprocess.Popen(['ip', 'addr', 'show'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            addr_output, error = result.communicate()
-            if result.returncode == 0:
-                # Look for wlan interfaces with inet addresses
-                for line in addr_output.split('\n'):
-                    if ('wlan' in line and 'state UP' in line) or ('inet ' in line and 'scope global' in line and ('wlan' in addr_output)):
-                        logger.debug(f"WiFi connected via interface check")
-                        return True
-            
-            logger.debug(f"WiFi not detected by any method")
-            return False
-            
+            return _default_route_iface() == iface
         except Exception as e:
             logger.error(f"Error checking WiFi status: {e}")
             return False
@@ -623,65 +896,20 @@ class Display:
         return max(0, min(100, quality))
 
     def get_wifi_signal_strength(self):
-        """Return a tuple (signal_dbm, quality_percent) if available."""
-        # Primary method: use `iw dev wlan0 link`
+        """(signal_dbm, quality_percent): /proc/net/wireless first, iw fallback."""
+        iface = getattr(self, "_wifi_iface", "wlan0")
+        dbm = _proc_wireless_dbm(iface)
+        if dbm is not None:
+            return float(dbm), self._dbm_to_quality(dbm)
         try:
-            result = subprocess.run(['iw', 'dev', self._wifi_iface, 'link'], capture_output=True, text=True, timeout=2)
-            if result.returncode == 0:
-                for line in result.stdout.split('\n'):
-                    if 'signal:' in line:
-                        try:
-                            raw_value = line.split('signal:')[1].split('dBm')[0].strip()
-                            signal_dbm = float(raw_value)
-                            return signal_dbm, self._dbm_to_quality(signal_dbm)
-                        except (ValueError, IndexError):
-                            logger.debug(f"Failed to parse iw signal line: {line.strip()}")
-                        break
-        except FileNotFoundError:
-            logger.debug("`iw` command not available for wifi strength measurement")
-        except subprocess.TimeoutExpired:
-            logger.debug("Timeout while fetching wifi strength via iw")
+            result = subprocess.run(["iw", "dev", iface, "link"],
+                                    capture_output=True, text=True, timeout=2)
+            for line in result.stdout.splitlines():
+                if "signal:" in line:
+                    signal_dbm = float(line.split("signal:")[1].split("dBm")[0].strip())
+                    return signal_dbm, self._dbm_to_quality(signal_dbm)
         except Exception as e:
-            logger.debug(f"Unexpected error while using iw for wifi strength: {e}")
-
-        # Fallback: use `iwconfig`
-        try:
-            result = subprocess.run(['iwconfig', self._wifi_iface], capture_output=True, text=True, timeout=2)
-            if result.returncode == 0:
-                quality = None
-                signal_dbm = None
-                for line in result.stdout.split('\n'):
-                    if 'Link Quality' in line:
-                        try:
-                            quality_part = line.split('Link Quality=')[1].split(' ')[0]
-                            if '/' in quality_part:
-                                numerator, denominator = quality_part.split('/')
-                                quality = int(float(numerator) / float(denominator) * 100)
-                        except (ValueError, IndexError):
-                            logger.debug(f"Failed to parse Link Quality line: {line.strip()}")
-                    if 'Signal level' in line:
-                        try:
-                            signal_part = line.split('Signal level=')[1].split(' ')[0]
-                            if '/' in signal_part:
-                                signal_part = signal_part.split('/')[0]
-                            signal_dbm = float(signal_part.replace('dBm', ''))
-                        except (ValueError, IndexError):
-                            logger.debug(f"Failed to parse Signal level line: {line.strip()}")
-
-                if signal_dbm is not None or quality is not None:
-                    if quality is None:
-                        quality = self._dbm_to_quality(signal_dbm)
-                    if signal_dbm is None and quality is not None:
-                        # approximate dbm from quality if needed
-                        signal_dbm = (quality / 100) * (-30 - (-90)) + (-90)
-                    return signal_dbm, quality
-        except FileNotFoundError:
-            logger.debug("`iwconfig` command not available for wifi strength measurement")
-        except subprocess.TimeoutExpired:
-            logger.debug("Timeout while fetching wifi strength via iwconfig")
-        except Exception as e:
-            logger.debug(f"Unexpected error while using iwconfig for wifi strength: {e}")
-
+            logger.debug(f"wifi strength unavailable: {e}")
         return None, None
 
     def get_wifi_wave_count(self, quality):
@@ -736,46 +964,34 @@ class Display:
             draw.text((text_x, text_y), ip_last_octet, font=self.shared_data.font_arial9, fill=0)
 
     def get_wifi_ip_last_octet(self):
-        """Get the last octet of the WiFi IP address (e.g., '.211' from '192.168.1.211')."""
-        try:
-            # Get IP address of wlan0 interface
-            result = subprocess.run(['ip', '-4', 'addr', 'show', self._wifi_iface], 
-                                  capture_output=True, text=True, timeout=2)
-            if result.returncode == 0:
-                # Parse the output to find the IP address
-                for line in result.stdout.split('\n'):
-                    if 'inet ' in line:
-                        # Extract IP address (format: "inet 192.168.1.211/24 ...")
-                        parts = line.strip().split()
-                        if len(parts) >= 2:
-                            ip_with_mask = parts[1]
-                            ip_address = ip_with_mask.split('/')[0]
-                            # Get the last octet
-                            octets = ip_address.split('.')
-                            if len(octets) == 4:
-                                return f".{octets[3]}"
-            return None
-        except Exception as e:
-            logger.error(f"Error getting WiFi IP address: {e}")
-            return None
+        """Last octet of the Wi-Fi IPv4 (e.g. '.211'), ioctl + 30 s cache."""
+        now = time.monotonic()
+        at, octet = getattr(self, "_ip_octet_cache", (None, None))
+        if at is not None and now - at < 30.0:
+            return octet
+        ip = _iface_ipv4(getattr(self, "_wifi_iface", "wlan0"))
+        octet = f".{ip.split('.')[3]}" if ip and len(ip.split(".")) == 4 else None
+        self._ip_octet_cache = (now, octet)
+        return octet
 
     def is_ap_mode_active(self):
-        """Check if AP mode is currently active."""
+        """AP active: hostapd process in /proc, or the AP address on the iface.
+
+        Cached 10 s: update_shared_data and get_wifi_status_text both ask
+        in the same tick, and the /proc scan is ~11 ms on this Pi.
+        """
+        now = time.monotonic()
+        at, value = getattr(self, "_ap_cache", (None, False))
+        if at is not None and now - at < 10.0:
+            return value
         try:
-            # Check if hostapd is running
-            result = subprocess.run(['pgrep', 'hostapd'], capture_output=True, text=True)
-            if result.returncode == 0:
-                return True
-            
-            # Alternative check: see if we're listening on AP interface
-            result = subprocess.run(['ip', 'addr', 'show', self._wifi_iface], capture_output=True, text=True)
-            if result.returncode == 0 and '192.168.4.1' in result.stdout:
-                return True
-                
-            return False
+            value = (_process_running("hostapd")
+                     or _iface_ipv4(getattr(self, "_wifi_iface", "wlan0")) == "192.168.4.1")
         except Exception as e:
             logger.error(f"Error checking AP mode status: {e}")
-            return False
+            value = False
+        self._ap_cache = (now, value)
+        return value
 
     def get_ap_client_count(self):
         """Get the number of clients connected to AP mode."""
@@ -802,93 +1018,30 @@ class Display:
             return 0
 
     def get_wifi_status_text(self):
-        """Get descriptive text for current Wi-Fi status."""
+        """Descriptive Wi-Fi status text (cached SSID, /proc + /sys checks)."""
         try:
-            # FIRST: Try system-level WiFi detection (most reliable)
-            # Method 1: Try iwgetid first (get SSID if available)
-            try:
-                result = subprocess.run(['iwgetid', '-r'], capture_output=True, text=True, timeout=2)
-                if result.returncode == 0 and result.stdout.strip():
-                    ssid = result.stdout.strip()
-                    logger.debug(f"[STATUS] WiFi connected via iwgetid: SSID={ssid}")
-                    return f"WiFi: {ssid}"
-            except:
-                pass
-            
-            # Method 2: Check if we have network connectivity (WiFi without SSID)
-            try:
-                result = subprocess.run(['ip', 'route', 'get', '8.8.8.8'], 
-                                      capture_output=True, text=True, timeout=2)
-                if result.returncode == 0 and 'via' in result.stdout:
-                    logger.debug(f"[STATUS] WiFi connected via ip route check")
-                    return "WiFi: Connected"
-            except:
-                pass
-            
-            # Method 3: Check for wlan interface with IP
-            try:
-                result = subprocess.run(['ip', 'addr', 'show'], 
-                                      capture_output=True, text=True, timeout=2)
-                if result.returncode == 0:
-                    # Look for wlan interfaces with inet addresses
-                    for line in result.stdout.split('\n'):
-                        if ('wlan' in line and 'state UP' in line) or ('inet ' in line and 'scope global' in line and ('wlan' in result.stdout)):
-                            logger.debug(f"[STATUS] WiFi connected via interface check")
-                            return "WiFi: Connected"
-            except:
-                pass
-            
-            # SECONDARY: Try to get status from WiFi manager (if available in same process)
-            if (hasattr(self.shared_data, 'ragnar_instance') and 
-                self.shared_data.ragnar_instance and 
-                hasattr(self.shared_data.ragnar_instance, 'wifi_manager')):
-                
-                wifi_mgr = self.shared_data.ragnar_instance.wifi_manager
-                
-                # Check AP mode status first
-                if hasattr(wifi_mgr, 'ap_mode_active') and wifi_mgr.ap_mode_active:
-                    # Try to get client count
-                    client_count = 0
-                    if hasattr(wifi_mgr, 'ap_clients_count'):
-                        client_count = wifi_mgr.ap_clients_count
-                    
-                    if client_count > 0:
-                        return f"AP: {client_count} client{'s' if client_count != 1 else ''}"
-                    else:
-                        return "AP: No clients"
-                
-                # Check Wi-Fi connection status
-                if hasattr(wifi_mgr, 'wifi_connected') and wifi_mgr.wifi_connected:
-                    if hasattr(wifi_mgr, 'current_ssid') and wifi_mgr.current_ssid:
-                        return f"WiFi: {wifi_mgr.current_ssid}"
-                    else:
-                        return "WiFi: Connected"
-                
-                # Check if cycling mode is active
-                if hasattr(wifi_mgr, 'cycling_mode') and wifi_mgr.cycling_mode:
+            ssid = self._wifi_ssid()
+            if ssid:
+                return f"WiFi: {ssid}"
+            wifi_mgr = getattr(getattr(self.shared_data, "ragnar_instance", None),
+                               "wifi_manager", None)
+            if wifi_mgr is not None:
+                if getattr(wifi_mgr, "ap_mode_active", False):
+                    count = getattr(wifi_mgr, "ap_clients_count", 0) or 0
+                    return (f"AP: {count} client{'s' if count != 1 else ''}"
+                            if count > 0 else "AP: No clients")
+                if getattr(wifi_mgr, "wifi_connected", False):
+                    current = getattr(wifi_mgr, "current_ssid", None)
+                    return f"WiFi: {current}" if current else "WiFi: Connected"
+                if getattr(wifi_mgr, "cycling_mode", False):
                     return "WiFi: Cycling"
-            
-            # TERTIARY: Check if we're in AP mode at system level
             if self.is_ap_mode_active():
-                # Try to get AP client count
-                try:
-                    result = subprocess.run(['hostapd_cli', '-i', self._wifi_iface, 'list_sta'], 
-                                          capture_output=True, text=True, timeout=2)
-                    if result.returncode == 0:
-                        clients = [line.strip() for line in result.stdout.strip().split('\n') if line.strip()]
-                        client_count = len(clients)
-                        if client_count > 0:
-                            return f"AP: {client_count} client{'s' if client_count != 1 else ''}"
-                        else:
-                            return "AP: No clients"
-                    else:
-                        return "AP: Active"
-                except:
-                    return "AP: Active"
-            
-            logger.debug(f"[STATUS] WiFi not detected by any method")
+                count = self.get_ap_client_count()
+                return (f"AP: {count} client{'s' if count != 1 else ''}"
+                        if count > 0 else "AP: No clients")
+            if self.is_wifi_connected():
+                return "WiFi: Connected"
             return "WiFi: Disconnected"
-            
         except Exception as e:
             logger.error(f"Error getting WiFi status text: {e}")
             return "WiFi: Unknown"
@@ -898,22 +1051,15 @@ class Display:
         return self.shared_data.manual_mode
 
     def is_interface_connected(self, interface):
-        """Check if any device is connected to the specified interface.
+        """Any complete ARP neighbour on interface (/proc/net/arp, no `ip neigh`).
 
-        A missing interface is a normal condition (e.g. ``usb0`` when the box is
-        not set up as a USB-ethernet gadget), so treat it as "not connected"
-        quietly instead of logging an error on every poll — ``ip neigh show dev
-        usb0`` otherwise fails with ``Cannot find device "usb0"`` every cycle.
+        A missing interface (usb0 when not a USB-ethernet gadget) is a
+        normal condition, quietly not connected.
         """
-        if not os.path.exists(f'/sys/class/net/{interface}'):
+        if not os.path.exists(f"/sys/class/net/{interface}"):
             return False
         try:
-            result = subprocess.Popen(['ip', 'neigh', 'show', 'dev', interface], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            output, error = result.communicate()
-            if result.returncode != 0:
-                logger.error(f"Error executing 'ip neigh show dev {interface}': {error}")
-                return False
-            return bool(output.strip())
+            return _arp_neighbours(interface) > 0
         except Exception as e:
             logger.error(f"Error checking connection status on {interface}: {e}")
             return False
@@ -1974,15 +2120,7 @@ class Display:
         self._cardputer_overlays(image)
         epd_img = _apply_epd_rotation(image, self.screen_reversed)
         self.epd_helper.display_partial(epd_img)
-        self.epd_helper.display_partial(epd_img)
-        web_img = _apply_web_rotation(image, self.web_screen_reversed)
-        try:
-            with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as img_file:
-                web_img.save(img_file)
-                img_file.flush()
-                os.fsync(img_file.fileno())
-        except Exception:
-            pass
+        self._mirror_screen_png(_apply_web_rotation(image, self.web_screen_reversed))
 
     # ── Camera screen (CardputerZero: P key) ─────────────────────────────
     CAMERA_WEB_MIRROR_SECONDS = 1.0
@@ -2108,12 +2246,7 @@ class Display:
                 self._push_frame_quiet(image)
                 if now >= next_web:
                     next_web = now + self.CAMERA_WEB_MIRROR_SECONDS
-                    try:
-                        web_img = _apply_web_rotation(image, self.shared_data.web_screen_reversed)
-                        with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as f:
-                            web_img.save(f)
-                    except Exception:
-                        pass
+                    self._mirror_screen_png(_apply_web_rotation(image, self.shared_data.web_screen_reversed))
         finally:
             if holding:
                 cam.release()
@@ -4493,13 +4626,7 @@ class Display:
                     output = _render_wd_gc9a01()
                     output = output.transpose(_Image.Transpose.FLIP_LEFT_RIGHT)
                     self.epd_helper.display_partial(output)
-                    try:
-                        web_path = os.path.join(self.shared_data.webdir, "screen.png")
-                        web_img = output.transpose(_Image.Transpose.FLIP_LEFT_RIGHT)
-                        with open(web_path, "wb") as f:
-                            web_img.save(f); f.flush(); os.fsync(f.fileno())
-                    except Exception:
-                        pass
+                    self._mirror_screen_png(output.transpose(_Image.Transpose.FLIP_LEFT_RIGHT))
                     time.sleep(TICK_SLEEP)
                     continue
 
@@ -4534,13 +4661,7 @@ class Display:
                     _last_text  = (wifi_on, ssid, ap_on, status_text, info_label)
                     _last_fidx  = _frame_idx
 
-                    try:
-                        web_path = os.path.join(self.shared_data.webdir, "screen.png")
-                        web_img = output.transpose(_Image.Transpose.FLIP_LEFT_RIGHT)
-                        with open(web_path, "wb") as f:
-                            web_img.save(f); f.flush(); os.fsync(f.fileno())
-                    except Exception:
-                        pass
+                    self._mirror_screen_png(output.transpose(_Image.Transpose.FLIP_LEFT_RIGHT))
 
             except Exception as exc:
                 logger.error("GC9A01 render error: %s", exc)
@@ -4663,9 +4784,8 @@ class Display:
                     y = BEZEL + PAD_Y + row_idx * (char_h + ROW_GAP)
                     draw.text((x, y), text, font=font, fill=CHAR_COLOR)
 
-                webdir = getattr(self.shared_data, "webdir", None)
-                if webdir:
-                    img.save(os.path.join(webdir, "screen.png"))
+                if getattr(self.shared_data, "webdir", None):
+                    self._mirror_screen_png(img)
             except Exception as exc:
                 logger.error(f"LCD1602 preview render error: {exc}")
 
@@ -4800,7 +4920,6 @@ class Display:
         W          = 128
         H          = 64
         TICK_SLEEP = 0.5    # seconds between ticks
-        PNG_EVERY  = 10     # save screen.png every N ticks
 
         # ── Initialise display ──────────────────────────────────────────
         from resources.waveshare_epd import ssd1306 as _ssd1306_mod
@@ -4825,7 +4944,6 @@ class Display:
         font_hdr  = _load_font(10)   # header bar text
         font_body = _load_font(9)    # all other lines
 
-        _png_counter  = 0
         _scroll_pos   = 0   # pixel offset for header scroll
 
         # Width (px) available in the header beside the brand prefix (mesh
@@ -4974,18 +5092,8 @@ class Display:
                 buf = epd.getbuffer(img)
                 epd.displayPartial(buf)
                 _scroll_pos += 2   # advance scroll 2px per tick (0.5s → ~4px/s)
-                # Save screen.png for web preview every PNG_EVERY ticks
-                _png_counter += 1
-                if _png_counter >= PNG_EVERY:
-                    _png_counter = 0
-                    try:
-                        web_path = os.path.join(self.shared_data.webdir, "screen.png")
-                        with open(web_path, "wb") as f:
-                            img.save(f)
-                            f.flush()
-                            os.fsync(f.fileno())
-                    except Exception:
-                        pass
+                # Web preview: mirror skips unchanged, throttles to 5 s.
+                self._mirror_screen_png(img)
 
             except Exception as exc:
                 logger.error("SSD1306 render error: %s", exc)
@@ -5168,14 +5276,10 @@ class Display:
 
             epd.display(epd.getbuffer(img))
 
-            # Save web thumbnail
+            # Web thumbnail (mirror skips unchanged / throttles writes)
             if _tick % PNG_EVERY == 0:
-                try:
-                    png_path = os.path.join(os.path.dirname(__file__), "web", "screen.png")
-                    # Scale up 4× so it's visible in browser
-                    img.resize((W * 4, H * 4), _Image.NEAREST).convert("RGB").save(png_path)
-                except Exception:
-                    pass
+                self._mirror_screen_png(
+                    img.resize((W * 4, H * 4), _Image.NEAREST).convert("RGB"))
 
             # Advance scroll
             _scroll_x -= 1
@@ -5439,12 +5543,7 @@ class Display:
                         _wd_override and self._wd_compact_page() == WD_PAGE_STATS))
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
-                    self.epd_helper.display_partial(epd_img)
-                    web_img = _apply_web_rotation(image, self.web_screen_reversed)
-                    with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as img_file:
-                        web_img.save(img_file)
-                        img_file.flush()
-                        os.fsync(img_file.fileno())
+                    self._mirror_screen_png(_apply_web_rotation(image, self.web_screen_reversed))
                     self._sleep_interruptible(current_page)
                     continue
 
@@ -5473,12 +5572,7 @@ class Display:
                     self._cardputer_overlays(image)
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
-                    self.epd_helper.display_partial(epd_img)
-                    web_img = _apply_web_rotation(image, self.web_screen_reversed)
-                    with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as img_file:
-                        web_img.save(img_file)
-                        img_file.flush()
-                        os.fsync(img_file.fileno())
+                    self._mirror_screen_png(_apply_web_rotation(image, self.web_screen_reversed))
                     self._sleep_interruptible(PAGE_MAIN)
                     continue
                 if render_w < 150 and 100 <= render_h < 170:
@@ -5496,12 +5590,7 @@ class Display:
                         raise
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
-                    self.epd_helper.display_partial(epd_img)
-                    web_img = _apply_web_rotation(image, self.web_screen_reversed)
-                    with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as img_file:
-                        web_img.save(img_file)
-                        img_file.flush()
-                        os.fsync(img_file.fileno())
+                    self._mirror_screen_png(_apply_web_rotation(image, self.web_screen_reversed))
                     self._sleep_interruptible(PAGE_MAIN)
                     continue
                 # A small e-paper rotated 90°/270° is now wide-and-short (the
@@ -5519,12 +5608,7 @@ class Display:
                         raise
                     epd_img = _apply_epd_rotation(image, self.screen_reversed)
                     self.epd_helper.display_partial(epd_img)
-                    self.epd_helper.display_partial(epd_img)
-                    web_img = _apply_web_rotation(image, self.web_screen_reversed)
-                    with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as img_file:
-                        web_img.save(img_file)
-                        img_file.flush()
-                        os.fsync(img_file.fileno())
+                    self._mirror_screen_png(_apply_web_rotation(image, self.web_screen_reversed))
                     self._sleep_interruptible(PAGE_MAIN)
                     continue
                 ref_w = self.shared_data.config.get('ref_width', 122)
@@ -5536,13 +5620,11 @@ class Display:
                     sx = self.scale_factor_x
                     sy = self.scale_factor_y
 
-                # Check for a battery (PiSugar / Waveshare UPS HAT) once per frame for title sizing + battery text
-                _pisugar_available = False
-                try:
-                    _ps = battery_source(self.shared_data)
-                    _pisugar_available = _ps is not None
-                except Exception:
-                    pass
+                # Battery (PiSugar / UPS HAT): probe at most hourly when
+                # absent, re-read the level at most once a minute, instead
+                # of probing on every frame for title sizing + battery text.
+                _bat_level, _bat_charging = self._battery_reading_cached()
+                _pisugar_available = _bat_level is not None
                 _title = self._unit_display_title()
                 if _pisugar_available:
                     draw.text((int(40 * sx), int(6 * sy)), _title, font=self.shared_data.font_viking_sm, fill=0)
@@ -5566,16 +5648,13 @@ class Display:
                 # Battery percentage (PiSugar / UPS HAT) - flush right in header
                 if _pisugar_available:
                     try:
-                        bat_level = _ps.get_battery_level()
-                        if bat_level is not None:
-                            bat_level = int(round(bat_level))
-                            charging = _ps.is_charging()
-                            bat_text = f"{bat_level}%+" if charging else f"{bat_level}%"
-                            bbox = self.shared_data.font_arial9.getbbox(bat_text)
-                            text_w = bbox[2] - bbox[0]
-                            tx = W - text_w - 1
-                            draw.text((tx, int(10 * sy)),
-                                      bat_text, font=self.shared_data.font_arial9, fill=0)
+                        bat_level = int(round(_bat_level))
+                        bat_text = f"{bat_level}%+" if _bat_charging else f"{bat_level}%"
+                        bbox = self.shared_data.font_arial9.getbbox(bat_text)
+                        text_w = bbox[2] - bbox[0]
+                        tx = W - text_w - 1
+                        draw.text((tx, int(10 * sy)),
+                                  bat_text, font=self.shared_data.font_arial9, fill=0)
                     except Exception:
                         pass
 
@@ -5663,13 +5742,8 @@ class Display:
                     epd_img = image
 
                 self.epd_helper.display_partial(epd_img)
-                self.epd_helper.display_partial(epd_img)
 
-                web_img = _apply_web_rotation(image, self.web_screen_reversed)
-                with open(os.path.join(self.shared_data.webdir, "screen.png"), 'wb') as img_file:
-                    web_img.save(img_file)
-                    img_file.flush()
-                    os.fsync(img_file.fileno())
+                self._mirror_screen_png(_apply_web_rotation(image, self.web_screen_reversed))
 
                 self._sleep_interruptible(PAGE_MAIN)
             except Exception as e:

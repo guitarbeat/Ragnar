@@ -20,7 +20,6 @@ import random
 import time
 import csv
 import logging
-import subprocess
 import threading
 import traceback
 
@@ -49,9 +48,12 @@ _detected_wifi_interface_time = 0
 def detect_wifi_interface(configured='auto'):
     """Detect the primary WiFi interface dynamically.
 
-    If *configured* is an explicit interface name (not 'auto'), return it as-is.
-    Otherwise auto-detect via nmcli, then sysfs, falling back to 'wlan0'.
-    Results are cached for 60 seconds to avoid repeated subprocess calls.
+    If *configured* is an explicit interface name (not 'auto'), return it
+    as-is. Otherwise auto-detect from sysfs (first interface with a
+    wireless/ directory), falling back to 'wlan0'. No nmcli subprocess:
+    sysfs is authoritative for "is this a Wi-Fi interface" and the old
+    nmcli-first order spawned a process on every cache expiry.
+    Results are cached for 60 seconds.
     """
     global _detected_wifi_interface, _detected_wifi_interface_time
 
@@ -62,23 +64,6 @@ def detect_wifi_interface(configured='auto'):
     if _detected_wifi_interface and (now - _detected_wifi_interface_time) < 60:
         return _detected_wifi_interface
 
-    # Method 1: nmcli — first managed wifi device
-    try:
-        result = subprocess.run(
-            ['nmcli', '-t', '-f', 'DEVICE,TYPE', 'device'],
-            capture_output=True, text=True, timeout=5
-        )
-        if result.returncode == 0:
-            for line in result.stdout.strip().split('\n'):
-                parts = line.split(':')
-                if len(parts) >= 2 and parts[1] == 'wifi':
-                    _detected_wifi_interface = parts[0]
-                    _detected_wifi_interface_time = now
-                    return _detected_wifi_interface
-    except Exception:
-        pass
-
-    # Method 2: sysfs — pick first interface that has wireless/ directory
     try:
         for name in sorted(os.listdir('/sys/class/net')):
             if os.path.isdir(f'/sys/class/net/{name}/wireless'):
@@ -88,7 +73,6 @@ def detect_wifi_interface(configured='auto'):
     except Exception:
         pass
 
-    # Fallback
     _detected_wifi_interface = 'wlan0'
     _detected_wifi_interface_time = now
     return _detected_wifi_interface
@@ -219,7 +203,7 @@ DISPLAY_PROFILES = {
 }
 
 
-logger = Logger(name="shared.py", level=logging.DEBUG) # Create a logger object 
+logger = Logger(name="shared.py", level=logging.INFO) # Create a logger object
 
 class SharedData:
     """Shared data between the different modules."""
@@ -1171,26 +1155,20 @@ class SharedData:
 
 
     def get_raspberry_mac(self):
-        """Get the MAC address of the primary network interface (usually wlan0 or eth0)."""
-        try:
-            # First try wlan0 (wireless interface)
-            result = subprocess.run(['cat', '/sys/class/net/wlan0/address'], 
-                                 capture_output=True, text=True)
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip().lower()
-            
-            # If wlan0 fails, try eth0 (ethernet interface)
-            result = subprocess.run(['cat', '/sys/class/net/eth0/address'], 
-                                 capture_output=True, text=True)
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip().lower()
-            
-            logger.warning("Could not find MAC address for wlan0 or eth0")
-            return None
-            
-        except Exception as e:
-            logger.error(f"Error getting Raspberry Pi MAC address: {e}")
-            return None
+        """MAC of the primary interface (wlan0, else eth0) from sysfs.
+
+        Direct file reads instead of `cat` subprocesses.
+        """
+        for iface in ("wlan0", "eth0"):
+            try:
+                with open(f"/sys/class/net/{iface}/address", encoding="ascii") as fh:
+                    mac = fh.read().strip().lower()
+                if mac:
+                    return mac
+            except OSError:
+                continue
+        logger.warning("Could not find MAC address for wlan0 or eth0")
+        return None
 
 
 

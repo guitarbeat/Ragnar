@@ -92,7 +92,8 @@ PP_AVATAR_INSET = 12  # was 10; more clearance from MPI3501 metal bezel
 PP_AVATAR_COL_W = 148
 
 # Config keys (all optional; defaults keep the old behaviour plus the pages).
-CFG_PAGE_TIMEOUT = "fb_page_timeout_s"      # seconds before Network/System return to Dashboard; 0 = stay
+CFG_PAGE_TIMEOUT = "fb_page_timeout_s"      # Network/System seconds before Dashboard; 0 = stay (Lamp keeps >=120)
+CFG_AMBIENT_IDLE_S = "fb_ambient_idle_s"    # idle seconds before Dashboard redacts sensitive stats; 0 = never
 CFG_PAGE_GPIO = "fb_page_key_gpio"          # BCM pin for a "next page" button to GND; -1 = off
 CFG_PAGE_TOUCH = "fb_page_touch"            # tap the touchscreen = next page
 CFG_DIM_IDLE_S = "fb_dim_idle_s"            # idle seconds before dimming; 0 = never
@@ -104,6 +105,19 @@ NIGHT_DIM_START_H = 23
 NIGHT_DIM_END_H = 7
 DIM_WAKE_GRACE_S = 60                       # a wake tap holds full brightness this long at night
 DEFAULT_PAGE_TIMEOUT = 120
+# Owner pages are glance-and-go: Network/System show addresses and service
+# internals, so they hand the glass back to the Dashboard after 30 s.
+# Lamp is a home-appliance page and keeps the long 120 s dwell. Dashboard
+# itself never times out; it goes ambient (redacted) instead, below.
+PAGE_TIMEOUTS = {PAGE_NETWORK: 30.0, PAGE_SYSTEM: 30.0, PAGE_LAMP: 120.0}
+AMBIENT_IDLE_S = 30.0          # Dashboard owner view -> ambient redaction
+# Facts cadence: system facts are cheap /proc reads but include two
+# subprocess probes (vcgencmd, systemctl), network facts spawn ip/iwgetid/
+# tailscale, header facts probe Wi-Fi + battery. None of that belongs on a
+# 1 s paint loop; page entry forces a refresh so a tap still sees fresh data.
+FACTS_TTL = {"system": 15.0, "network": 60.0, "header": 30.0}
+PISUGAR_ABSENT_TTL_S = 3600.0  # no PiSugar server: re-probe at most hourly
+BATTERY_TTL_S = 60.0           # present battery: re-read at most once a minute
 DEFAULT_PAGE_GPIO = 13                      # KEY3 "next page" in Ragnar's 4-key layout; 5 = swap, 6 = flip
 TRIGGER_FILE = "/tmp/ragnar-fb-next-page"   # `touch` it = next page (no hardware needed)
 
@@ -186,17 +200,52 @@ def apply_transposes(image, ops):
 # ---------------------------------------------------------------- page state
 
 class PageCycler:
-    """Current page + auto-return. Thread-safe; `seq` bumps on every change."""
+    """Current page + auto-return. Thread-safe; `seq` bumps on every change.
 
-    def __init__(self, pages=PAGES, timeout_s=DEFAULT_PAGE_TIMEOUT, clock=time.monotonic):
+    Per-page dwell by default (PAGE_TIMEOUTS: Network/System 30 s, Lamp
+    120 s, Dashboard stays). An explicit ``timeout_s`` is the old single
+    dwell for every non-Dashboard page (0 = stay); ``timeouts`` overrides
+    individual pages. ``set_timeout_s`` is the config path: the configured
+    value is the Network/System dwell, Lamp keeps at least 120 s, and 0
+    means stay everywhere.
+    """
+
+    def __init__(self, pages=PAGES, timeout_s=None, timeouts=None, clock=time.monotonic):
         self.pages = tuple(pages)
-        self.timeout_s = float(timeout_s or 0)
         self._clock = clock
         self._idx = 0
         self._changed_at = clock()
         self._last_press = 0.0
         self._lock = threading.Lock()
         self.seq = 0
+        self.timeouts = dict(PAGE_TIMEOUTS)
+        if timeout_s is not None:
+            self.timeout_s = float(timeout_s or 0)
+            self.timeouts = {page: self.timeout_s for page in self.pages}
+        else:
+            self.timeout_s = PAGE_TIMEOUTS.get(PAGE_NETWORK, 30.0)
+        if timeouts:
+            self.timeouts.update({k: float(v or 0) for k, v in timeouts.items()})
+
+    def set_timeout_s(self, value):
+        """Apply fb_page_timeout_s: Network/System dwell, Lamp >= 120 s."""
+        try:
+            value = float(value or 0)
+        except (TypeError, ValueError):
+            value = PAGE_TIMEOUTS[PAGE_NETWORK]
+        with self._lock:
+            self.timeout_s = value
+            if value <= 0:
+                self.timeouts = {page: 0.0 for page in self.pages}
+            else:
+                self.timeouts = {
+                    PAGE_NETWORK: value,
+                    PAGE_SYSTEM: value,
+                    PAGE_LAMP: max(PAGE_TIMEOUTS[PAGE_LAMP], value),
+                }
+
+    def timeout_for(self, page):
+        return float(self.timeouts.get(page, 0) or 0)
 
     def next(self, debounce_s=0.35) -> str:
         with self._lock:
@@ -211,15 +260,74 @@ class PageCycler:
 
     def current(self) -> str:
         with self._lock:
+            page = self.pages[self._idx]
+            dwell = self.timeout_for(page)
             if (
                 self._idx
-                and self.timeout_s > 0
-                and self._clock() - self._changed_at >= self.timeout_s
+                and dwell > 0
+                and self._clock() - self._changed_at >= dwell
             ):
                 self._idx = 0
                 self._changed_at = self._clock()
                 self.seq += 1
-            return self.pages[self._idx]
+                page = self.pages[0]
+            return page
+
+
+class AmbientController:
+    """Dashboard owner/ambient state. Thread-safe; clock injectable.
+
+    Owner view shows the real counters. After ``idle_s`` with no tap the
+    Dashboard goes ambient: creds/vulns/attacks and sensitive status text
+    are redacted to generic placeholders (Freydis, greeting rotation, the
+    clock and the lamp page are untouched). The first tap while ambient is
+    consumed to wake the owner view, exactly like the night-dim wake tap,
+    so it must not also change page; the next tap cycles as usual. This is
+    independent of dimming: ambient is about who can read the glass, dim
+    is about brightness, and one tap can wake both.
+    """
+
+    def __init__(self, idle_s=AMBIENT_IDLE_S, clock=time.monotonic):
+        self.idle_s = float(idle_s or 0)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last_activity = clock()
+
+    @classmethod
+    def from_config(cls, cfg):
+        cfg = cfg or {}
+        try:
+            idle = float(cfg.get(CFG_AMBIENT_IDLE_S, AMBIENT_IDLE_S))
+        except (TypeError, ValueError):
+            idle = AMBIENT_IDLE_S
+        return cls(idle_s=idle)
+
+    def is_ambient(self, now=None) -> bool:
+        if self.idle_s <= 0:
+            return False
+        with self._lock:
+            now = self._clock() if now is None else now
+            return now - self._last_activity >= self.idle_s
+
+    def note_activity(self, now=None) -> bool:
+        """Record a tap/key. True = consumed as owner wake (no page change)."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            was_ambient = self.idle_s > 0 and now - self._last_activity >= self.idle_s
+            self._last_activity = now
+            return was_ambient
+
+
+# Counters/status that must not sit readable on an unattended Dashboard.
+AMBIENT_REDACTED_KEYS = frozenset({"crednbr", "vulnnbr", "attacksnbr", "datanbr", "zombiesnbr"})
+AMBIENT_STATUS_LABEL = "Working"
+AMBIENT_SAYS = "All quiet here. Tap for details."
+
+
+def ambient_status_label(raw):
+    """Generic status word for ambient: never the attack/loot detail."""
+    label, _tint = describe_status_chip(raw)
+    return AMBIENT_STATUS_LABEL if label.strip().lower() != "idle" else "Idle"
 
 
 # ---------------------------------------------------------------- dimming
@@ -410,11 +518,53 @@ def _lamp_history():
             pending = None
     return entries[-12:]
 
+_LAMP_ERROR_WORDS = {
+    "not_advertising": "Lamp not seen: power, range, or app?",
+    "connect_timeout": "Lamp seen, connect timed out",
+    "write_failed": "Lamp refused the command",
+    "worker_timeout": "Bridge worker timed out",
+    "unknown": "Last lamp command failed",
+}
+
+def _lamp_error_words(error_class, misses=None):
+    """Status-v2 error_class in plain words for the glass; "" when none."""
+    if not error_class:
+        return ""
+    if error_class == "not_advertising" and misses:
+        return (f"Lamp not seen ({misses} missed scans)" if misses > 1
+                else "Lamp not seen on last scan")
+    return _LAMP_ERROR_WORDS.get(error_class, "Last lamp command failed")
+
+def _lamp_seen_text(st):
+    """'Seen' row value: last sighting age + consecutive misses (v2).
+
+    A v1 status.json has neither field; say so instead of guessing.
+    """
+    misses = st.get("consecutive_misses")
+    age = st.get("last_seen_age_s")
+    if misses is None and age is None and not st.get("schema_version"):
+        return "no scan data", "ink"
+    if age is None:
+        seen = "never seen"
+    elif age < 90:
+        seen = "just now"
+    else:
+        seen = fmt_duration(age) + " ago"
+    if misses is not None:
+        seen += f" \u00b7 {misses} miss" + ("" if misses == 1 else "es")
+    return seen, ("warn" if misses else "ink")
+
 def _lamp_facts():
     data = {"ok": False, "known": True, "bridge": False, "matter": False,
             "bt_held": None, "bt_rssi": None, "rssi": {}, "last": "", "pairing_age_s": None,
             "paired_at": None, "backup_age_s": None, "bridge_uptime_s": None,
-            "restarts": None, "history": [], "state": {}, "health": ""}
+            "restarts": None, "history": [], "state": {}, "health": "",
+            # Status v2 (additive; None/empty on a v1 status.json)
+            "schema_version": None, "heartbeat_at": None, "queue_depth": None,
+            "worker_restarts": None, "last_scan_at": None, "last_seen_at": None,
+            "last_seen_age_s": None, "consecutive_misses": None,
+            "scan_hits": None, "scan_misses": None, "error_class": None,
+            "desired": None}
     try:
         out = _run(["docker", "inspect", "-f",
                     "{{.State.Running}}|{{.State.StartedAt}}|{{.RestartCount}}",
@@ -445,17 +595,50 @@ def _lamp_facts():
             data["bt_rssi"] = int(m.group(1))
     except Exception:
         pass
-    # RSSI from bridge status.json (advertisement scan, updated ~60s)
+    # Bridge status.json: RSSI (advertisement scan, updated ~60s) plus the
+    # v2 truth fields. A stale sample must never read as fresh signal:
+    # v2 nulls rssi.dbm once aged out and keeps last_dbm/stale/rssi_age_s;
+    # a v1 file gets the same treatment here from its sample age.
     try:
         import json as _json
         with open(os.path.join(LAMP_DATA_DIR, "status.json")) as _f:
-            _rssi = (_json.load(_f) or {}).get("rssi") or {}
-        if isinstance(_rssi.get("dbm"), (int, float)):
-            _dbm = int(_rssi["dbm"])
-            _at = _parse_iso(_rssi.get("at") or "")
+            _bs = _json.load(_f) or {}
+        if not isinstance(_bs, dict):
+            _bs = {}
+        _rssi = _bs.get("rssi") if isinstance(_bs.get("rssi"), dict) else {}
+        for _k in ("schema_version", "queue_depth", "worker_restarts",
+                   "consecutive_misses", "scan_hits", "scan_misses",
+                   "error_class", "desired"):
+            if _bs.get(_k) is not None:
+                data[_k] = _bs[_k]
+        data["heartbeat_at"] = _parse_iso(_bs.get("heartbeat_at") or "")
+        data["last_scan_at"] = _parse_iso(_bs.get("last_scan_at") or "")
+        data["last_seen_at"] = _parse_iso(_bs.get("last_seen_at") or "")
+        if data["last_seen_at"]:
+            data["last_seen_age_s"] = max(0, int(time.time() - data["last_seen_at"]))
+        _at = _parse_iso(_rssi.get("at") or "")
+        _age = max(0, int(time.time() - _at)) if _at else _rssi.get("rssi_age_s")
+        _scan_s = _rssi.get("scan_seconds")
+        _stale = bool(_rssi.get("stale")) or (
+            _age is not None and isinstance(_scan_s, (int, float)) and _scan_s > 0
+            and _age > 2 * _scan_s)
+        _last_dbm = _rssi.get("last_dbm")
+        if not isinstance(_last_dbm, (int, float)):
+            _last_dbm = _rssi.get("dbm")
+        _dbm = _rssi.get("dbm") if not _stale else None
+        if isinstance(_dbm, (int, float)):
+            _dbm = int(_dbm)
             data["bt_rssi"] = _dbm
-            data["rssi"] = {"dbm": _dbm, "quality": _rssi.get("quality") or rssi_quality(_dbm),
-                            "at": _at, "age_s": max(0, int(time.time() - _at)) if _at else None,
+        else:
+            _dbm = None
+        if _rssi:
+            data["rssi"] = {"dbm": _dbm,
+                            "quality": (_rssi.get("quality") or rssi_quality(_dbm)) if _dbm is not None else None,
+                            "at": _at, "age_s": _age, "stale": _stale,
+                            "last_dbm": int(_last_dbm) if isinstance(_last_dbm, (int, float)) else None,
+                            "median_dbm": _rssi.get("median_dbm"),
+                            "p10_dbm": _rssi.get("p10_dbm"),
+                            "sample_count": _rssi.get("sample_count"),
                             "min_dbm": _rssi.get("min_dbm"), "max_dbm": _rssi.get("max_dbm"),
                             "bars": rssi_bars(_dbm)}
     except Exception:
@@ -501,7 +684,11 @@ def _lamp_facts():
             data["backup_age_s"] = max(0, int(time.time() - newest))
     except OSError:
         pass
-    if data["ok"] and data["bt_held"]:
+    if data["ok"] and _lamp_error_words(data.get("error_class"),
+                                        data.get("consecutive_misses")):
+        data["health"] = _lamp_error_words(data["error_class"],
+                                           data.get("consecutive_misses"))
+    elif data["ok"] and data["bt_held"]:
         data["health"] = "Bridge up, Bluetooth held by app?"
     elif data["ok"]:
         data["health"] = "Alexa can reach the lamp"
@@ -537,14 +724,22 @@ def _draw_lamp_pill(disp, draw, x, cy, rgb=True):
     st = lamp_status()
     ok = bool(st.get("ok"))
     known = bool(st.get("known"))
-    label = "LAMP READY" if ok else ("LAMP DOWN" if known else "LAMP ?")
-    f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
-    w = int(f.getlength(label) + 30)
-    col = (90, 235, 130) if ok else ((255, 95, 85) if known else (146, 152, 166))
+    # Bridge up is not lamp-ready when v2 says the lamp is not answering.
+    doubtful = ok and bool(st.get("error_class") or st.get("consecutive_misses"))
+    label = ("LAMP ?" if doubtful else
+             "LAMP READY" if ok else ("LAMP DOWN" if known else "LAMP ?"))
+    f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
+    w = int(f.getlength(label) + 32)
+    col = ((255, 190, 80) if doubtful else
+           (90, 235, 130) if ok else ((255, 95, 85) if known else (146, 152, 166)))
     if rgb:
-        _rrect(draw, (x, cy - 11, x + w, cy + 11), 10, fill=(33, 26, 34), outline=col, width=1)
-        draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), fill=col)
-        draw.text((x + 21, cy), label, font=f, fill=(238, 238, 230), anchor="lm")
+        _rrect(draw, (x, cy - 12, x + w, cy + 12), 10, fill=(33, 26, 34), outline=col, width=1)
+        # Shape repeats the word: filled = ready, hollow = down/unknown.
+        if ok and not doubtful:
+            draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), fill=col)
+        else:
+            draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), outline=col, width=2)
+        draw.text((x + 22, cy), label, font=f, fill=(238, 238, 230), anchor="lm")
     else:
         _rrect(draw, (x, cy - 10, x + w, cy + 10), 8, outline=1, width=1)
         draw.ellipse((x + 8, cy - 4, x + 16, cy + 4), fill=1)
@@ -740,9 +935,35 @@ def sysfs_battery(root="/sys/class/power_supply"):
     return None
 
 
-def battery_status():
-    """Real battery only: PiSugar server, else a kernel battery; None if neither."""
-    return pisugar_battery() or sysfs_battery()
+_BATTERY_CACHE = {"at": None, "value": None}
+_BATTERY_LOCK = threading.Lock()
+
+
+def battery_status(now=None):
+    """Real battery only: PiSugar server, else a kernel battery; None if neither.
+
+    Probing is cached: a present battery is re-read at most once a minute,
+    and when there is no battery at all (this Pi: no PiSugar server, no
+    kernel battery) the socket probe that proves it runs at most hourly
+    instead of on every header refresh. ``now`` is injectable for tests.
+    """
+    now = time.monotonic() if now is None else now
+    with _BATTERY_LOCK:
+        at, value = _BATTERY_CACHE["at"], _BATTERY_CACHE["value"]
+        ttl = BATTERY_TTL_S if value is not None else PISUGAR_ABSENT_TTL_S
+        if at is not None and now - at < ttl:
+            return value
+    value = pisugar_battery() or sysfs_battery()
+    with _BATTERY_LOCK:
+        _BATTERY_CACHE["at"] = now
+        _BATTERY_CACHE["value"] = value
+    return value
+
+
+def reset_battery_cache():
+    with _BATTERY_LOCK:
+        _BATTERY_CACHE["at"] = None
+        _BATTERY_CACHE["value"] = None
 
 
 def header_facts():
@@ -766,17 +987,67 @@ def wifi_level(dbm):
     return 0
 
 
+def bucket_temp_c(temp):
+    """CPU temp in 2 °C buckets: glanceable, and paint-key stable."""
+    if temp is None:
+        return None
+    return int(round(float(temp) / 2.0) * 2)
+
+
+def bucket_dbm(dbm):
+    """Signal in 5 dBm buckets (display and paint key use the same value)."""
+    if dbm is None:
+        return None
+    return int(round(float(dbm) / 5.0) * 5)
+
+
+def bucket_load(load):
+    """Load averages in 0.1 buckets."""
+    return tuple(round(float(x or 0), 1) for x in (load or (0.0, 0.0, 0.0))[:3])
+
+
 class FactsCache:
     """Last-known facts per name; stale entries refresh on a background thread."""
 
     def __init__(self, fetchers=None, ttl=None):
         self.fetchers = fetchers or {"network": network_facts, "system": system_facts,
                                      "header": header_facts}
-        self.ttl = ttl or {"network": 10.0, "system": 5.0, "header": 5.0}
+        self.ttl = dict(FACTS_TTL)
+        if ttl:
+            self.ttl.update(ttl)
         self._data = {}
         self._busy = set()
         self._errors = {}   # name -> consecutive refresh failures
         self._lock = threading.Lock()
+
+    def peek(self, name):
+        """Last-known facts with no refresh trigger (paint-key path)."""
+        with self._lock:
+            entry = self._data.get(name)
+        return entry[1] if entry else {}
+
+    def refresh(self, name, force=False):
+        """Kick a background refresh if stale (or forced). True if started."""
+        with self._lock:
+            if name not in self.fetchers or name in self._busy:
+                return False
+            entry = self._data.get(name)
+            stale = entry is None or time.monotonic() - entry[0] > self.ttl.get(name, 10.0)
+            if not (force or stale):
+                return False
+            self._busy.add(name)
+        threading.Thread(target=self._refresh, args=(name,), daemon=True).start()
+        return True
+
+    def refresh_for_page(self, page):
+        """Page entry: force-refresh exactly the facts that page shows."""
+        names = {
+            PAGE_DASHBOARD: ("header",),
+            PAGE_NETWORK: ("network", "header"),
+            PAGE_SYSTEM: ("system", "network", "header"),
+            PAGE_LAMP: ("system", "header"),
+        }.get(page, ("header",))
+        return [name for name in names if self.refresh(name, force=True)]
 
     def get(self, name):
         with self._lock:
@@ -1066,8 +1337,8 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
         y = bot / 2 + 1
         left_x = inset
         if show_tailscale:
-            chip = "TS" if ts_on else "TS—"
-            chip_f = _font(disp, "ArialB.TTF", 12)
+            chip = "TS UP" if ts_on else "TS DOWN"
+            chip_f = _font(disp, "ArialB.TTF", 14)
             cw = int(chip_f.getlength(chip) + 10)
             _rrect(draw, (inset, y - 8, inset + cw, y + 8), 5,
                    fill=_c(disp, draw, "good" if ts_on else "bad"))
@@ -1090,8 +1361,8 @@ def draw_status_bar(disp, draw, W, H, page, net=None, hdr=None, hide_url=False, 
               fill=PORTRAIT_FOOTER_TEXT if getattr(draw, "mode", "RGB") == "RGB" else ink, anchor="rm")
     left2 = inset
     if show_tailscale:
-        chip = "TS" if ts_on else "TS—"
-        chip_f = _font(disp, "ArialB.TTF", 12)
+        chip = "TS UP" if ts_on else "TS DOWN"
+        chip_f = _font(disp, "ArialB.TTF", 14)
         cw = int(chip_f.getlength(chip) + 10)
         _rrect(draw, (inset, y2 - 8, inset + cw, y2 + 8), 5,
                fill=_c(disp, draw, "good" if ts_on else "bad"))
@@ -1126,8 +1397,8 @@ def draw_title_bar(disp, image, draw, W, H, subtitle=None, hdr=None, show_badge=
     y_bat = band_top + 11
     y_bars = band_top + 22
     name_font = _font(disp, "Viking.TTF", 20, fallback="Arial.ttf")
-    small = _font(disp, "ArialB.TTF", 13)
-    chip_font = _font(disp, "ArialB.TTF", 12)
+    small = _font(disp, "ArialB.TTF", 14)
+    chip_font = _font(disp, "ArialB.TTF", 14)
     title = _title(disp)
     chip = subtitle or ("MANUAL" if getattr(sd, "manual_mode", False) else "AUTO")
     chip_w = chip_font.getlength(chip) + 14
@@ -1596,7 +1867,7 @@ def _draw_tile(disp, image, draw, box, key, label, icon_name, tint, rgb, shared=
 
 def _draw_tile_wide(disp, image, draw, box, key, label, icon_name, tint, rgb, shared=None, isz=20, pad=10,
                    radius=None, mute_zero=False, fit_label=False, delta=0, progress=None, short_label=None,
-                   card=True):
+                   card=True, redacted=False):
     """Wide card for portrait: icon + label left, number right, one line.
 
     mute_zero (portrait): a zero value dims the 0, its icon and the border to
@@ -1630,12 +1901,12 @@ def _draw_tile_wide(disp, image, draw, box, key, label, icon_name, tint, rgb, sh
     delta_w = 0
     delta_f = None
     if delta > 0 and rgb:
-        delta_f = _font(disp, "ArialB.TTF", 11)
+        delta_f = _font(disp, "ArialB.TTF", 14)
         delta_w = int(delta_f.getlength("+" + short_stat(delta))) + 5 + 9   # text + gap + arrow
     if fit_label:
         # A longer label (portrait "Known hosts") steps down to the room left
         # beside this tile's own number instead of shrinking every label.
-        room = (x1 - pad - num_f.getlength(short_stat(val))) - 5 - delta_w - label_x
+        room = (x1 - pad - num_f.getlength("––" if redacted else short_stat(val))) - 5 - delta_w - label_x
         size = int(label_f.size)
         while size > 10 and label_f.getlength(label) > room:
             size -= 1
@@ -1644,14 +1915,16 @@ def _draw_tile_wide(disp, image, draw, box, key, label, icon_name, tint, rgb, sh
             label = short_label       # "+N" is showing and the long label would touch it
             label_f = _font(disp, "ArialB.TTF", int(shared[0].size))
     label_ink = CARD_LABEL
+    if redacted:
+        val = 0
     if muted and rgb:
         label_ink = tuple(int(round(v * PORTRAIT_ZERO_LABEL_DIM)) for v in CARD_LABEL)
     draw.text((label_x, cy0), label, font=label_f, fill=label_ink if rgb else 0, anchor="lm")
     ink = (accent if (val > 0 or muted) else CARD_ZERO) if rgb else 0
-    draw.text((x1 - pad, cy0), short_stat(val), font=num_f, fill=ink, anchor="rm")
+    draw.text((x1 - pad, cy0), "––" if redacted else short_stat(val), font=num_f, fill=ink, anchor="rm")
     if delta_f is not None:
         # "+N" with a small up arrow, just left of the count that went up.
-        tx = x1 - pad - num_f.getlength(short_stat(val)) - 5
+        tx = x1 - pad - num_f.getlength("––" if redacted else short_stat(val)) - 5
         draw.text((tx, cy0 + 1), "+" + short_stat(delta), font=delta_f, fill=accent, anchor="rm")
         ax = tx - delta_f.getlength("+" + short_stat(delta)) - 6
         cy = cy0 + 1
@@ -1839,7 +2112,7 @@ def font_lacks_glyphs(disp, name, text):
 
 
 def _draw_bubble(disp, draw, box, rgb, tail="left", max_lines=2, font_name="Creamy.ttf", sizes=None,
-                 align="left", min_h=30, tail_x=None, pad_y=None, leading=4, glyph_fallback=None, balance=False, tail_outline=False, pad_x=10, attempts=None):
+                 align="left", min_h=30, tail_x=None, pad_y=None, leading=4, glyph_fallback=None, balance=False, tail_outline=False, pad_x=10, attempts=None, says_override=None):
     sd = disp.shared_data
     x0, y0, x1, y1 = box
     if y1 - y0 < min_h:
@@ -1865,7 +2138,7 @@ def _draw_bubble(disp, draw, box, rgb, tail="left", max_lines=2, font_name="Crea
     if pad_y is None:
         pad_y = pad
     kw = {"sizes": sizes} if sizes else {}
-    says = getattr(sd, "ragnarsays", "")
+    says = says_override if says_override is not None else getattr(sd, "ragnarsays", "")
     # glyph_fallback (portrait only): draw just the characters Creamy lacks (digits
     # 0 1 3 5 7) in a same-style font; the rest of the bubble stays Creamy.
     def fit(n_lines, size_list):
@@ -2089,7 +2362,7 @@ def draw_portrait_unified_footer(disp, draw, W, H, page, net, hdr, rgb, state_la
     dots_left = draw_page_dots(draw, W - inset - stamp_w - 10, y1, idx, len(PAGES),
                                ink if not rgb else bright, PORTRAIT_DOT_OFF if rgb else dim)
     ts_on = bool(net.get("tailscale_ip"))
-    chip_f = _font(disp, "ArialB.TTF", 12)
+    chip_f = _font(disp, "ArialB.TTF", 14)
     url_w = f.getlength(url)
     left1 = inset
     # Say "Tailscale" in full when it fits beside the whole URL. If it does not, an up badge is
@@ -2323,33 +2596,64 @@ def _load_ai_icon(disp, name):
     return im
 
 
+_RESIZED_ICON_CACHE = {}
+
+
+def _resized_icon(icon, box_w, box_h):
+    """AI symbol fitted in box, LANCZOS-resized once and cached.
+
+    The uncached path resized every icon and converted the whole
+    320x480 canvas to RGBA and back for every paste, several times a
+    frame; that was most of the Dashboard repaint cost.
+    """
+    key = (id(icon), int(box_w), int(box_h))
+    hit = _RESIZED_ICON_CACHE.get(key)
+    if hit is not None and hit[0] is icon:
+        return hit[1]
+    sc = min(box_w / icon.width, box_h / icon.height)
+    nw, nh = max(1, int(round(icon.width * sc))), max(1, int(round(icon.height * sc)))
+    ic = icon.resize((nw, nh), Image.LANCZOS)
+    if len(_RESIZED_ICON_CACHE) > 128:
+        _RESIZED_ICON_CACHE.clear()
+    _RESIZED_ICON_CACHE[key] = (icon, ic)  # keep ref: id() must stay unique
+    return ic
+
+
 def _paste_ai_icon(image, icon, cx, cy, box_w, box_h):
     """Paste a full-color AI symbol fitted inside box_w x box_h, centered on (cx, cy)."""
     if icon is None:
         return False
-    s = min(box_w / icon.width, box_h / icon.height)
-    nw, nh = max(1, int(round(icon.width * s))), max(1, int(round(icon.height * s)))
-    ic = icon.resize((nw, nh), Image.LANCZOS)
-    pos = (int(round(cx - nw / 2.0)), int(round(cy - nh / 2.0)))
-    base = image.convert("RGBA")
-    base.alpha_composite(ic, pos)
-    if image.mode == "RGBA":
-        image.paste(base)
-    else:
-        image.paste(base.convert(image.mode))
+    ic = _resized_icon(icon, box_w, box_h)
+    pos = (int(round(cx - ic.width / 2.0)), int(round(cy - ic.height / 2.0)))
+    image.paste(ic, pos, ic)
     return True
+
+
+_SYMBOL_MASK_CACHE = {}
+
+
+def _symbol_mask(art, size):
+    key = (id(art), tuple(size) if size else None)
+    hit = _SYMBOL_MASK_CACHE.get(key)
+    if hit is not None and hit[0] is art:
+        return hit[1]
+    gray = art.convert("L")
+    if size is not None and gray.size != tuple(size):
+        gray = gray.resize(tuple(size), Image.NEAREST)
+    # Threshold off-white corners (240..255 in some BMPs) to 0 alpha so no box appears.
+    mask = gray.point(lambda v: 0 if v >= 220 else min(255, int((255 - v) * 1.25)))
+    if len(_SYMBOL_MASK_CACHE) > 128:
+        _SYMBOL_MASK_CACHE.clear()
+    _SYMBOL_MASK_CACHE[key] = (art, mask)
+    return mask
 
 
 def _paste_symbol(image, art, cx, cy, color, rgb, size=None):
     """Paste a dark-ink-on-white BMP symbol tinted to color with transparent bg."""
     if art is None:
         return False
-    gray = art.convert("L")
-    if size is not None and gray.size != size:
-        gray = gray.resize(size, Image.NEAREST)
-    # Threshold off-white corners (240..255 in some BMPs) to 0 alpha so no box appears.
-    mask = gray.point(lambda v: 0 if v >= 220 else min(255, int((255 - v) * 1.25)))
-    w, h = gray.size
+    mask = _symbol_mask(art, size)
+    w, h = mask.size
     pos = (int(round(cx - w / 2.0)), int(round(cy - h / 2.0)))
     if rgb and color != 0:
         image.paste(color, pos, mask=mask)
@@ -2439,10 +2743,30 @@ def _dashboard_header(disp, now=None):
     return (full if (cfg.get("mesh_enabled") and full) else _title(disp)), False
 
 
+_WARM_BG_CACHE = {}
+
+
 def _warm_bg(image, draw, W, H, accent=None):
     """Night-glass background: vertical plum gradient, a soft ember glow
     near the top, and a sparse deterministic ember/star field. Cheap,
-    static, no flicker between frames."""
+    static, no flicker between frames.
+
+    The finished background is cached per (size, accent) and pasted:
+    rebuilding it cost a 480-line gradient loop plus two full-canvas
+    RGBA conversions on every repaint.
+    """
+    key = (int(W), int(H), tuple(accent) if accent else None)
+    cached = _WARM_BG_CACHE.get(key)
+    if cached is None:
+        cached = Image.new("RGB", (W, H))
+        _paint_warm_bg(cached, ImageDraw.Draw(cached), W, H, accent=accent)
+        if len(_WARM_BG_CACHE) > 8:
+            _WARM_BG_CACHE.clear()
+        _WARM_BG_CACHE[key] = cached
+    image.paste(cached, (0, 0))
+
+
+def _paint_warm_bg(image, draw, W, H, accent=None):
     top, bottom = (26, 17, 28), (12, 9, 15)
     for y in range(H):
         f = y / max(1, H - 1)
@@ -2468,6 +2792,8 @@ def _warm_bg(image, draw, W, H, accent=None):
     base_img = image.convert("RGBA")
     base_img.alpha_composite(glow)
     image.paste(base_img.convert(image.mode))
+
+
 
 
 def _soft_card(draw, box, radius=14, fill=None, outline=None):
@@ -2535,23 +2861,33 @@ def _vikingc_band(disp, W, height=11, margin=6, n=6):
     return _VIKINGC_ART_CACHE[key]
 
 
+_ORNAMENT_LAYER_CACHE = {}
+
+
 def _vikingc_ornaments(disp, image, W, H):
-    """Composite the four inset corner knots and the knotwork band on top."""
-    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    inset, size = 4, 30
-    for orient in ("tl", "tr", "bl", "br"):
-        c = _vikingc_corner(disp, size, orient)
-        if c is None:
-            continue
-        x = inset if orient in ("tl", "bl") else W - inset - c.width
-        y = inset if orient in ("tl", "tr") else H - inset - c.height
-        layer.alpha_composite(c, (x, y))
-    band = _vikingc_band(disp, W)
-    if band is not None:
-        layer.alpha_composite(band, (0, 79))
-    base = image.convert("RGBA")
-    base.alpha_composite(layer)
-    image.paste(base.convert(image.mode))
+    """Composite the four inset corner knots and the knotwork band on top.
+
+    The ornament layer is static, so it is built once per canvas size and
+    pasted with its alpha as mask instead of converting the whole canvas
+    to RGBA and back every frame.
+    """
+    key = (int(W), int(H))
+    layer = _ORNAMENT_LAYER_CACHE.get(key)
+    if layer is None:
+        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        inset, size = 4, 30
+        for orient in ("tl", "tr", "bl", "br"):
+            c = _vikingc_corner(disp, size, orient)
+            if c is None:
+                continue
+            x = inset if orient in ("tl", "bl") else W - inset - c.width
+            y = inset if orient in ("tl", "tr") else H - inset - c.height
+            layer.alpha_composite(c, (x, y))
+        band = _vikingc_band(disp, W)
+        if band is not None:
+            layer.alpha_composite(band, (0, 79))
+        _ORNAMENT_LAYER_CACHE[key] = layer
+    image.paste(layer, (0, 0), layer)
 
 
 def _vikingc_dots(draw, cx, cy, active_idx, total=4, hint=True):
@@ -2594,13 +2930,13 @@ def _vikingc_footer(disp, draw, W, H, page_idx, hdr, net):
     if pct is None:
         return
     pct = max(0.0, min(100.0, float(pct)))
-    bx = 244
+    bx = 230  # % text ends before the bottom-right corner knot (x>=286)
     draw.rounded_rectangle((bx, 457, bx + 20, 467), radius=2, outline=VIKINGC_INK, width=1)
     draw.rectangle((bx + 20, 460, bx + 22, 464), fill=VIKINGC_INK)
     fw = max(2, int(round(16 * pct / 100.0)))
     col = _c(disp, draw, "good") if pct >= 30 else (_c(disp, draw, "warn") if pct >= 15 else _c(disp, draw, "bad"))
     draw.rectangle((bx + 2, 459, bx + 2 + fw, 465), fill=col)
-    draw.text((bx + 26, 462), f"{int(round(pct))}%", font=_font(disp, "ArialB.TTF", 12), fill=VIKINGC_INK, anchor="lm")
+    draw.text((bx + 26, 462), f"{int(round(pct))}%", font=_font(disp, "ArialB.TTF", 14), fill=VIKINGC_INK, anchor="lm")
 
 
 _VIKINGC_COLORS = {
@@ -2617,13 +2953,9 @@ def _vikingc_color(key):
 
 
 def _vikingc_paste_ai(image, icon, cx, cy, box_w, box_h):
-    """Same placement as the approved preview generator (alpha_composite on RGBA)."""
-    s = min(box_w / icon.width, box_h / icon.height)
-    nw, nh = max(1, int(round(icon.width * s))), max(1, int(round(icon.height * s)))
-    ic = icon.resize((nw, nh), Image.LANCZOS)
-    base = image.convert("RGBA")
-    base.alpha_composite(ic, (int(round(cx - nw / 2.0)), int(round(cy - nh / 2.0))))
-    image.paste(base.convert(image.mode))
+    """Same placement as the approved preview generator (alpha over RGB)."""
+    ic = _resized_icon(icon, box_w, box_h)
+    image.paste(ic, (int(round(cx - ic.width / 2.0)), int(round(cy - ic.height / 2.0))), ic)
 
 
 # Full-body pose frames (woman/fullbody/<name>.png) share one 1864x1636 canvas with
@@ -2710,11 +3042,7 @@ def _vikingc_avatar(disp, image, sd):
     pose = _vikingc_pose_sprite(disp, name) if name else None
     if pose is not None:
         sp, ox, oy = pose
-        base = image.convert("RGBA")
-        layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
-        layer.paste(sp, (ox, oy))
-        base.alpha_composite(layer)
-        image.paste(base.convert(image.mode))
+        image.paste(sp, (ox, oy), sp)
         return
     key = ("avatar",)
     raw = _VIKINGC_ART_CACHE.get(key)
@@ -2737,12 +3065,13 @@ def _vikingc_avatar(disp, image, sd):
         _draw_full_body_avatar(disp, image, sd, (76, 198, 244, 386), True)
         return
     x0, y0, x1, y1 = 76, 198, 244, 386
-    sc = min((x1 - x0) / raw.width, (y1 - y0) / raw.height)
-    nw, nh = max(1, int(round(raw.width * sc))), max(1, int(round(raw.height * sc)))
-    sp = raw.resize((nw, nh), Image.LANCZOS)
-    base = image.convert("RGBA")
-    base.alpha_composite(sp, (x0 + (x1 - x0 - nw) // 2, y1 - nh))
-    image.paste(base.convert(image.mode))
+    sp = _VIKINGC_ART_CACHE.get(("avatar_scaled",))
+    if sp is None:
+        sc = min((x1 - x0) / raw.width, (y1 - y0) / raw.height)
+        nw, nh = max(1, int(round(raw.width * sc))), max(1, int(round(raw.height * sc)))
+        sp = raw.resize((nw, nh), Image.LANCZOS)
+        _VIKINGC_ART_CACHE[("avatar_scaled",)] = sp
+    image.paste(sp, (x0 + (x1 - x0 - sp.width) // 2, y1 - sp.height), sp)
 
 
 def _vikingc_symbol(disp, image, draw, name, cx, cy, size, accent):
@@ -2755,7 +3084,10 @@ def _vikingc_symbol(disp, image, draw, name, cx, cy, size, accent):
         draw_icon(image, name, cx, cy, size - 2, accent)
 
 
-def _vikingc_bubble(disp, draw, box, tail_x, tail_h=16):
+_BUBBLE_LAYOUT_CACHE = {}
+
+
+def _vikingc_bubble(disp, draw, box, tail_x, tail_h=16, says_override=None):
     sd = disp.shared_data
     x0, y0, x1, y1 = box
     bg = VIKINGC_BUBBLE_BG
@@ -2765,20 +3097,30 @@ def _vikingc_bubble(disp, draw, box, tail_x, tail_h=16):
     draw.polygon([(tx - tw, y1 - 1), (tx + tw, y1 - 1), (tx, y1 + tail_h)], fill=bg)
     draw.line([(tx - tw, y1), (tx, y1 + tail_h), (tx + tw, y1)], fill=VIKINGC_BUBBLE_EDGE, width=1)
     draw.line([(tx - tw + 1, y1 - 1), (tx + tw - 1, y1 - 1)], fill=bg, width=2)
-    says = getattr(sd, "ragnarsays", "")
+    says = says_override if says_override is not None else getattr(sd, "ragnarsays", "")
     max_w, max_h = (x1 - x0) - 28, (y1 - y0) - 12
-    squash = "".join(str(says or "").split())
-    chosen = None
-    for n_lines, sizes in ((2, (22, 21, 20, 19, 18)), (3, (20, 19, 18, 17, 16))):
-        f, lines = fit_wrapped(disp, says, max_w, max_h, n_lines, name=PORTRAIT_BUBBLE_FONT, leading=4,
-                               glyph_fallback=BUBBLE_GLYPH_FALLBACK, sizes=sizes)
-        chosen = (f, lines)
-        if "".join("".join(lines).split()) == squash:
-            break
-    f, lines = chosen
-    lines = _balance_two(f, lines)
-    if len(lines) == 3:
-        lines = _balance_n(f, lines)
+    # Layout cache: fit_wrapped/balance are hundreds of font.getlength
+    # calls (~12 ms) for a result that only depends on the text and box.
+    cache_key = (str(says or ""), max_w, max_h)
+    cached = _BUBBLE_LAYOUT_CACHE.get(cache_key)
+    if cached is not None:
+        f, lines = cached
+    else:
+        squash = "".join(str(says or "").split())
+        chosen = None
+        for n_lines, sizes in ((2, (22, 21, 20, 19, 18)), (3, (20, 19, 18, 17, 16))):
+            f, lines = fit_wrapped(disp, says, max_w, max_h, n_lines, name=PORTRAIT_BUBBLE_FONT, leading=4,
+                                   glyph_fallback=BUBBLE_GLYPH_FALLBACK, sizes=sizes)
+            chosen = (f, lines)
+            if "".join("".join(lines).split()) == squash:
+                break
+        f, lines = chosen
+        lines = _balance_two(f, lines)
+        if len(lines) == 3:
+            lines = _balance_n(f, lines)
+        if len(_BUBBLE_LAYOUT_CACHE) > 32:
+            _BUBBLE_LAYOUT_CACHE.clear()
+        _BUBBLE_LAYOUT_CACHE[cache_key] = (f, lines)
     size = getattr(f, "size", 22)
     lh = size + 4
     total_h = len(lines) * lh - 4
@@ -2791,9 +3133,9 @@ def _vikingc_bubble(disp, draw, box, tail_x, tail_h=16):
         cy += lh
 
 
-def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
+def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None, ambient=False):
     sd = disp.shared_data
-    hdr, net = _hdr(facts_cache), _net(facts_cache)
+    hdr, net = _hdr(facts_cache), {}  # portrait Dashboard draws no network facts
     _warm_bg(image, draw, W, H)
 
     # 1. One header slot: name, or greeting in its place sometimes.
@@ -2808,9 +3150,13 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
               fill=VIKINGC_GOLD_DIM if is_greeting else VIKINGC_GOLD, anchor="mt")
     _rrect(draw, (14, 42, W - 14, 70), 9, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     label, tint = describe_status_chip(_status(sd))
+    if ambient:
+        # Generic status only: no attack/loot wording, no SSID, calm tint.
+        label = ambient_status_label(_status(sd))
+        tint = "good" if label == "Idle" else "title"
     state_color = _c(disp, draw, tint)
     mode_label, mode_icon_key, mode_rgb = _dashboard_mode(sd)
-    mode_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    mode_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
     mode_w = mode_f.getlength(mode_label)
     # Approved refined-C preview: SLEEPING starts at x=226 (moon centred at 214)
     # and is drawn in the preview purple (205, 135, 255).
@@ -2826,32 +3172,35 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
         mode_art = _sleep_mode_icon() if mode_icon_key == "sleep" else _load_static_icon(disp, mode_icon_key)
         _paste_symbol(image, mode_art, mode_icon_cx, 56, mode_rgb, True, size=(16, 16))
     mode_left = mode_icon_cx - 8 - 10
-    ai_house = _load_ai_icon(disp, "house") if label.upper() == "IDLE" else None
+    ai_house = _load_ai_icon(disp, "house") if label.upper() in ("IDLE", "WORKING") else None
     if ai_house is not None:
         _vikingc_paste_ai(image, ai_house, 30, 56, 20, 18)
     else:
         _paste_symbol(image, _load_status_icon(disp, sd), 30, 56, state_color, True, size=(20, 20))
-    st_f = _font(disp, "ArialB.TTF", 13, fallback="Arial.ttf")
-    ssid_f = _font(disp, "Arial.ttf", 12, fallback="ArialB.TTF")
+    st_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
+    ssid_f = _font(disp, "Arial.ttf", 14, fallback="ArialB.TTF")
     st_txt = label.upper()
     draw.text((46, 56), st_txt, font=st_f, fill=state_color, anchor="lm")
-    ssid = (hdr or {}).get("ssid") or (net or {}).get("ssid") or ""
+    ssid = "" if ambient else ((hdr or {}).get("ssid") or (net or {}).get("ssid") or "")
     sx = int(round(46 + st_f.getlength(st_txt) + 8))
     if ssid and mode_left - sx > 20:
         draw.text((sx, 56), clip_text(ssid_f, ssid, mode_left - sx), font=ssid_f, fill=VIKINGC_DIM, anchor="lm")
 
     # 2. Speech bubble, tail down at Freydis. No greeting line here:
     # it rotates into the header slot above instead of always showing.
-    _vikingc_bubble(disp, draw, (14, 100, W - 14, 182), W // 2)
+    _vikingc_bubble(disp, draw, (14, 100, W - 14, 182), W // 2,
+                    says_override=AMBIENT_SAYS if ambient else None)
 
     # 3. Freydis centred, six gold-outlined stat badges.
-    _halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    _hd = ImageDraw.Draw(_halo)
-    for _r, _a in ((96, 16), (76, 22), (58, 28)):
-        _hd.ellipse((W // 2 - _r, 292 - _r, W // 2 + _r, 292 + _r),
-                    fill=(255, 150, 80, _a))
-    _base = image.convert("RGBA"); _base.alpha_composite(_halo)
-    image.paste(_base.convert(image.mode))
+    _halo = _VIKINGC_ART_CACHE.get(("halo", W, H))
+    if _halo is None:
+        _halo = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        _hd = ImageDraw.Draw(_halo)
+        for _r, _a in ((96, 16), (76, 22), (58, 28)):
+            _hd.ellipse((W // 2 - _r, 292 - _r, W // 2 + _r, 292 + _r),
+                        fill=(255, 150, 80, _a))
+        _VIKINGC_ART_CACHE[("halo", W, H)] = _halo
+    image.paste(_halo, (0, 0), _halo)
     _vikingc_avatar(disp, image, sd)
 
     def stat(key):
@@ -2866,20 +3215,21 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
     for items, x0 in ((left_s, 10), (right_s, 252)):
         cx = x0 + 29
         for key, icon, cy in items:
-            _rrect(draw, (x0, cy - 25, x0 + 58, cy + 25), 9, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
+            _rrect(draw, (x0 - 2, cy - 25, x0 + 60, cy + 25), 9, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)  # 62 wide: 14px "Zombies" fits
             accent = _vikingc_color(tints.get(key, "ink"))
             if key == "datanbr":
                 accent = (255, 190, 70)  # preview amber for the loot count
+            redacted = ambient and key in AMBIENT_REDACTED_KEYS
+            if redacted:
+                accent = VIKINGC_MUTED
             _vikingc_symbol(disp, image, draw, icon, cx, cy - 14, 20, accent)
-            txt = short_stat(stat(key))
+            txt = "––" if redacted else short_stat(stat(key))
             vf = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
-            for sz in (14, 13, 12, 11):
-                if vf.getlength(txt) <= 52:
-                    break
-                vf = _font(disp, "ArialB.TTF", sz, fallback="Arial.ttf")
+            if vf.getlength(txt) > 52:
+                vf = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
             draw.text((cx, cy + 3), txt, font=vf, fill=accent, anchor="mm")
             lab = {t[0]: t[1] for t in TILES}.get(key, key)
-            draw.text((cx, cy + 17), lab, font=_font(disp, "ArialB.TTF", 12, fallback="Arial.ttf"),
+            draw.text((cx, cy + 17), lab, font=_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"),
                       fill=VIKINGC_INK, anchor="mm")
 
     # 4. Recon row at the bottom.
@@ -2893,7 +3243,10 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
             dx = int(round(10 + col_w * i))
             draw.line((dx, 404, dx, 430), fill=(52, 46, 36), width=1)
         accent = _c(disp, draw, tnt)
-        val = short_stat(stat(key))
+        redacted = ambient and key in AMBIENT_REDACTED_KEYS
+        if redacted:
+            accent = VIKINGC_MUTED
+        val = "––" if redacted else short_stat(stat(key))
         vf = _font(disp, "ArialB.TTF", 16, fallback="Arial.ttf")
         icn = _load_ai_icon(disp, icon)
         iw = 21 if icn is None else max(1, int(round(icn.width * min(21 / icn.width, 21 / icn.height))))
@@ -2903,7 +3256,7 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
         _vikingc_symbol(disp, image, draw, icon, gx + iw / 2.0, 412, 20, accent)
         draw.text((gx + iw + gap_iv, 412), val, font=vf, fill=accent, anchor="lm")
         lab = {t[0]: t[1] for t in TILES}.get(key, key)
-        draw.text((cx, 430), lab, font=_font(disp, "ArialB.TTF", 12, fallback="Arial.ttf"),
+        draw.text((cx, 430), lab, font=_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"),
                   fill=VIKINGC_INK, anchor="mm")
 
     # 5. Page dots left, clock in its own pill right (stale-frame detector).
@@ -2911,7 +3264,7 @@ def _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache=None):
     # (inset 4, size 30, so it starts at x=W-34), which used to sit on the PM.
     # Lamp pill lives on Lamp page only.
     stamp = _local_now().strftime("%I:%M %p").lstrip("0")
-    clock_f = _font(disp, "ArialB.TTF", 13, fallback="Arial.ttf")
+    clock_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
     pill_right = W - 40
     pill_left = int(pill_right - clock_f.getlength(stamp) - 20)
     _rrect(draw, (pill_left, 449, pill_right, 475), 13,
@@ -2932,40 +3285,40 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
     host = str(facts.get("hostname") or "ragnar")
     ssid = facts.get("ssid") or hdr.get("ssid") or ""
     dbm = hdr.get("dbm")
-    sub = host
     if ssid:
-        sub += f"  •  {ssid}"
-        if dbm is not None:
-            sub += f" ({int(dbm)} dBm)"
+        # Shape+word, not colour alone: bars in the rows below, the
+        # quality word here, dBm bucketed to 5 like the paint key.
+        sub = f"{ssid} · {rssi_quality(dbm)} ({bucket_dbm(dbm)} dBm)" if dbm is not None else ssid
     else:
-        sub += "  •  not on Wi-Fi"
-    sf = _font(disp, "Arial.ttf", 12, fallback="ArialB.TTF")
-    for sz in (10, 9):
-        if sf.getlength(sub) <= W - 92:
-            break
-        sf = _font(disp, "Arial.ttf", sz, fallback="ArialB.TTF")
+        sub = f"{host}  •  not on Wi-Fi"
+    sf = _font(disp, "Arial.ttf", 14, fallback="ArialB.TTF")  # clip, never shrink below 14
     draw.text((W / 2, 55), clip_text(sf, sub, W - 92), font=sf,
               fill=_c(disp, draw, "good") if ssid else VIKINGC_DIM, anchor="mm")
 
     # Primary endpoint card.
     _rrect(draw, (10, 98, W - 10, 172), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-    lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    lab_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
     draw.text((20, 108), "OPEN THE DASHBOARD", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     ip = facts.get("lan_ip") or ""
     url = f"http://{ip}:8000" if ip else "no network"
     uf = _font(disp, "ArialB.TTF", 17, fallback="Arial.ttf")
-    for sz in (16, 15, 14, 13):
+    for sz in (16, 15, 14):
         if uf.getlength(url) <= W - 40:
             break
         uf = _font(disp, "ArialB.TTF", sz, fallback="Arial.ttf")
     draw.text((20, 125), url, font=uf, fill=_c(disp, draw, "b5"), anchor="lt")
     ts_ip = facts.get("tailscale_ip") or ""
     ts_on = bool(ts_ip)
-    pill_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    pill_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
     pill = "Tailscale UP" if ts_on else "Tailscale DOWN"
-    pw = pill_f.getlength(pill) + 40  # preview pill is (20, 149, 124, 166)
-    _rrect(draw, (20, 149, 20 + pw, 166), 6, fill=_c(disp, draw, "good" if ts_on else "bad"))
-    draw.text((20 + pw / 2, 157.5), pill, font=pill_f, fill=(10, 20, 14), anchor="mm")
+    pw = pill_f.getlength(pill) + 44
+    _rrect(draw, (20, 147, 20 + pw, 168), 6, fill=_c(disp, draw, "good" if ts_on else "bad"))
+    # Filled dot = up, hollow = down: shape repeats the word.
+    if ts_on:
+        draw.ellipse((30, 153, 38, 161), fill=(10, 20, 14))
+    else:
+        draw.ellipse((30, 153, 38, 161), outline=(10, 20, 14), width=2)
+    draw.text((44 + pill_f.getlength(pill) / 2, 157.5), pill, font=pill_f, fill=(10, 20, 14), anchor="mm")
 
     # 2x2 routing grid.
     bw = (W - 28) // 2
@@ -2982,17 +3335,14 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
         draw.text((x0 + 10, y0 + 10), lab, font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
         val = str(val)
         vf = _font(disp, "ArialB.TTF", 14 if len(val) > 13 else 15, fallback="Arial.ttf")
-        for sz in (13, 12, 11, 10):
-            if vf.getlength(val) <= bw - 20:
-                break
-            vf = _font(disp, "ArialB.TTF", sz, fallback="Arial.ttf")
+        val = clip_text(vf, val, bw - 20)  # clip at 14, never shrink below it
         col = VIKINGC_INK if tnt == "ink" else (VIKINGC_DIM if tnt == "dim" else _c(disp, draw, tnt))
         draw.text((x0 + 10, y0 + 27), val, font=vf, fill=col, anchor="lt")
 
     # Interface rows.
     draw.text((20, 304), "CONNECTIONS", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     ifaces = sorted(facts.get("interfaces") or [], key=lambda i: (not i.get("ip"), i.get("name", "")))
-    if_f = _font(disp, "DejaVuSansMono.ttf", 12, fallback="Arial.ttf")
+    if_f = _font(disp, "DejaVuSansMono.ttf", 14, fallback="Arial.ttf")
     n = len(ifaces)
     row_h, step = 26, 30
     if n > 4:
@@ -3012,8 +3362,10 @@ def _render_vikingc_network(disp, image, draw, W, H, facts=None, hdr=None):
         else:
             draw.ellipse((20, mid - 4, 28, mid + 4), outline=VIKINGC_MUTED, width=1)
         ink_c = VIKINGC_INK if up else VIKINGC_MUTED
-        draw.text((36, mid), clip_text(if_f, str(i.get("name", "?")), 120), font=if_f, fill=ink_c, anchor="lm")
-        draw.text((W - 20, mid), str(i.get("ip") or "—"), font=if_f, fill=ink_c, anchor="rm")
+        # Word + filled/hollow dot + colour: state never rides on colour alone.
+        draw.text((36, mid), clip_text(if_f, str(i.get("name", "?")), 140), font=if_f, fill=ink_c, anchor="lm")
+        draw.text((W - 20, mid), f"{'UP' if up else 'DOWN'} {i.get('ip') or '—'}",
+                  font=if_f, fill=ink_c, anchor="rm")
         py += step
 
     _vikingc_footer(disp, draw, W, H, 1, hdr, facts)
@@ -3030,11 +3382,11 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     ip = net.get("lan_ip") or facts.get("lan_ip") or ""
     sub = f"{ip}:8000" if ip else "no network"
-    draw.text((W / 2, 55), sub, font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
+    draw.text((W / 2, 55), sub, font=_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"),
               fill=_c(disp, draw, "b5") if ip else VIKINGC_DIM, anchor="mm")
 
-    lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
-    small_f = _font(disp, "Arial.ttf", 12, fallback="ArialB.TTF")
+    lab_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
+    small_f = _font(disp, "Arial.ttf", 14, fallback="ArialB.TTF")
     temp = facts.get("cpu_temp_c")
     load = facts.get("load") or (0.0, 0.0, 0.0)
     cpus = max(1, int(facts.get("cpus") or 1))
@@ -3046,12 +3398,12 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     # Hero thermal + status banner.
     _rrect(draw, (10, 98, W - 10, 164), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
     draw.text((22, 109), "PI TEMPERATURE", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
-    draw.text((22, 126), f"{temp:.0f}°C" if temp is not None else "?",
+    draw.text((22, 126), f"{bucket_temp_c(temp)}°C" if temp is not None else "?",
               font=_font(disp, "ArialB.TTF", 26, fallback="Arial.ttf"), fill=VIKINGC_INK, anchor="lt")
     t = temp or 0
     t_word, t_tint = ("HOT", "bad") if t >= 75 else (("WARM", "warn") if t >= 65 else ("OK", "good"))
     t_col = _c(disp, draw, t_tint)
-    ok_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    ok_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
     bw_ok = max(34, ok_f.getlength(t_word) + 14)
     _rrect(draw, (96, 131, 96 + bw_ok, 151), 6, fill=(20, 56, 32) if t_tint == "good" else VIKINGC_CARD,
            outline=t_col, width=1)
@@ -3067,7 +3419,7 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
         th_label, th_tint = "ok", "good"
     svc = str(facts.get("ragnar_service") or "?")
     svc_tint = "good" if svc == "active" else ("warn" if svc in ("activating", "reloading") else "bad")
-    row_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+    row_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
     for yy, txt, tn in ((118, f"Service: {svc}", svc_tint), (138, f"Throttle: {th_label}", th_tint)):
         col = _c(disp, draw, tn)
         draw.ellipse((158, yy - 4, 166, yy + 4), fill=col)
@@ -3081,7 +3433,7 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     mf = (mem_used / mem_total) if mem_total else 0
     df = (disk_used / disk_total) if disk_total else 0
     meters = (
-        ("LOAD 1/5/15m", f"{load[0]:.2f}  {load[1]:.2f}  {load[2]:.2f}", lf, l_tint, f"{cpus}-core nominal"),
+        ("LOAD 1/5/15m", "  ".join(f"{x:.1f}" for x in bucket_load(load)), lf, l_tint, f"{cpus}-core"),
         ("MEMORY", f"{fmt_bytes(mem_used)} / {fmt_bytes(mem_total)}", mf,
          "warn" if mem_total and mf > 0.85 else "b5", f"{fmt_bytes(mem_avail)} free"),
         ("DISK", f"{fmt_bytes(disk_used)} / {fmt_bytes(disk_total)}", df,
@@ -3117,24 +3469,28 @@ def _render_vikingc_system(disp, image, draw, W, H, facts=None, hdr=None, net=No
     draw.line((146, 384, 146, 428), fill=VIKINGC_DIV, width=1)
     draw.text((160, 386), "WI-FI", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
     ssid = hdr.get("ssid") or net.get("ssid") or ""
-    wf = _font(disp, "ArialB.TTF", 13, fallback="Arial.ttf")
-    draw.text((160, 407), clip_text(wf, ssid or "not on Wi-Fi", W - 20 - 160), font=wf,
+    wf = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
+    _dbm = hdr.get("dbm")
+    _wifi_txt = (f"{ssid} {rssi_quality(_dbm)}" if ssid and _dbm is not None
+                 else (ssid or "not on Wi-Fi"))
+    draw.text((160, 407), clip_text(wf, _wifi_txt, W - 20 - 160), font=wf,
               fill=_c(disp, draw, "good") if ssid else VIKINGC_DIM, anchor="lt")
 
     _vikingc_footer(disp, draw, W, H, 2, hdr, net)
     _vikingc_ornaments(disp, image, W, H)
 
 
-def render_dashboard(disp, image, draw, W, H, facts_cache=None):
+def render_dashboard(disp, image, draw, W, H, facts_cache=None, ambient=False):
     """Dashboard: header, avatar + 2x5 stat cards + short bubble, footer."""
     sd = disp.shared_data
     rgb = getattr(image, "mode", "1") == "RGB"
     inset = PP_AVATAR_INSET
     draw.rectangle((0, 0, W, H), fill=(0, 0, 0) if rgb else 0)
-    hdr, net = _hdr(facts_cache), _net(facts_cache)
+    hdr = _hdr(facts_cache)
     portrait_dash = W < H
+    net = {} if portrait_dash else _net(facts_cache)  # only landscape chrome shows IP/TS
     if portrait_dash and rgb:
-        return _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache)
+        return _render_vikingc_dashboard(disp, image, draw, W, H, facts_cache, ambient=ambient)
     if portrait_dash:
         # No top bar: the hero starts at the top edge; chrome moves to the unified footer.
         status_bot = -7
@@ -3145,6 +3501,9 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
     body_top = status_bot + 7
     body_bot = title_top - 7
     label, tint = describe_status_chip(_status(sd))
+    if ambient:
+        label = ambient_status_label(_status(sd))
+        tint = "good" if label == "Idle" else "title"
     values = _tile_values(sd)
 
     if W >= H:
@@ -3157,7 +3516,8 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
         art = min(col_w - 4, body_bot - body_top - 64)       # art is square
         art_top = title_top - art
         _draw_bubble(disp, draw, (inset, body_top, inset + col_w, art_top - 12), rgb,
-                     tail="down", max_lines=3)
+                     tail="down", max_lines=3,
+                     says_override=AMBIENT_SAYS if ambient else None)
         _draw_avatar(image, sd, (inset, art_top, inset + col_w, title_top), rgb, align="bottom")
         rx0, rx1 = inset + col_w + 12, W - inset
         chip_h = _chip_height(disp, label, rx1 - rx0)
@@ -3180,7 +3540,8 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
             bx = rx0 + c * (cw + gap)
             by = top + r * (row_h + gap)
             _draw_tile_wide(disp, image, draw, (bx, by, bx + cw, by + row_h), key, lab, icon, tnt, rgb,
-                            (label_f, num_f), isz=16, pad=8)
+                            (label_f, num_f), isz=16, pad=8,
+                            redacted=ambient and key in AMBIENT_REDACTED_KEYS)
         return
 
     # Portrait 320x480, Ragnar symbols layout (Arron 2026-12-23):
@@ -3222,7 +3583,7 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
         for key, bmp_name in row_items:
             _, lab, fallback_icon, tnt = by_key[key]
             lab_txt = ""
-            val_txt = short_stat(stat(key))
+            val_txt = "––" if (ambient and key in AMBIENT_REDACTED_KEYS) else short_stat(stat(key))
             for lsz, vsz in ((16, 17), (15, 16), (14, 15), (13, 14), (12, 13), (11, 12), (10, 11)):
                 lf = _font(disp, "Arial.ttf", lsz, fallback="ArialB.TTF")
                 vf = _font(disp, "ArialB.TTF", vsz, fallback="Arial.ttf")
@@ -3256,7 +3617,7 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
         vx = x + ICON + 6
         draw.text((vx, cy), g["val"], font=g["vf"], fill=accent if rgb else 0, anchor="lm")
         d = deltas.get(g["key"], 0)
-        if d > 0 and rgb:
+        if d > 0 and rgb and not (ambient and g["key"] in AMBIENT_REDACTED_KEYS):
             df = _font(disp, "ArialB.TTF", 10)
             dx_pos = vx + g["vf"].getlength(g["val"]) + 2
             if dx_pos + df.getlength("+" + short_stat(d)) <= x + 100:
@@ -3292,7 +3653,7 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
     ssid_f = _font(disp, "Arial.ttf", 14, fallback="ArialB.TTF")
     avail_left = max(40, mode_left - 54)
     draw.text((51, 88), clip_text(st_f, label.upper(), avail_left), font=st_f, fill=state_color, anchor="lm")
-    ssid = (hdr or {}).get("ssid") or (net or {}).get("ssid") or ""
+    ssid = "" if ambient else ((hdr or {}).get("ssid") or (net or {}).get("ssid") or "")
     if ssid:
         draw.text((51, 104), clip_text(ssid_f, ssid, avail_left), font=ssid_f,
                   fill=CARD_LABEL if rgb else 0, anchor="lm")
@@ -3301,6 +3662,7 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
     _draw_bubble(disp, draw, (14, 125, W - 14, 217), rgb, tail="down", max_lines=2,
                  font_name=PORTRAIT_BUBBLE_FONT, sizes=PORTRAIT_BUBBLE_SIZES, align="center",
                  tail_x=W // 2, pad_x=PORTRAIT_BUBBLE_PAD_X, pad_y=PORTRAIT_BUBBLE_PAD_Y, leading=3,
+                 says_override=AMBIENT_SAYS if ambient else None,
                  attempts=((2, (26, 25, 24, 23, 22, 21, 20, 19, 18)), (3, (20, 19, 18, 17, 16))), glyph_fallback=BUBBLE_GLYPH_FALLBACK, balance=True,
                  tail_outline=True)
 
@@ -3328,10 +3690,10 @@ def render_dashboard(disp, image, draw, W, H, facts_cache=None):
                 _paste_ai_icon(image, ai, cx, icon_cy, ssz, ssz)
             elif not _paste_symbol(image, bmp, cx, icon_cy, accent, rgb, size=(ssz, ssz)):
                 draw_icon(image, fallback_icon, cx, icon_cy, ssz - 2, accent)
-            text = short_stat(val)
+            text = "––" if (ambient and key in AMBIENT_REDACTED_KEYS) else short_stat(val)
             draw.text((cx, num_cy), text, font=s_num, fill=accent if rgb else 0, anchor="mm")
             d = deltas.get(key, 0)
-            if d > 0 and rgb:
+            if d > 0 and rgb and not (ambient and key in AMBIENT_REDACTED_KEYS):
                 df = _font(disp, "ArialB.TTF", 9)
                 draw.text((cx, icon_cy - 15), "+" + short_stat(d), font=df, fill=accent, anchor="mm")
             pass  # side stat labels removed (Arron 2026-12-23)
@@ -3614,30 +3976,39 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
                   fill=VIKINGC_GOLD, anchor="mt")
         _rrect(draw, (40, 42, W - 40, 68), 8, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
         draw.text((W / 2, 55), "Corner Lamp",
-                  font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
+                  font=_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"),
                   fill=VIKINGC_INK, anchor="mm")
         # Hero: state + inferred color swatch
         state = st.get("state") or {}
         rgb_val = state.get("rgb")
         _rrect(draw, (10, 78, W - 10, 152), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        col = _c(disp, draw, "good") if ok else _c(disp, draw, "bad")
-        hero = "Glowing" if (ok and state.get("power")) else ("Ready" if ok else "Needs help")
+        _err = st.get("error_class")
+        col = (_c(disp, draw, "warn") if (ok and _err) else
+               _c(disp, draw, "good") if ok else _c(disp, draw, "bad"))
+        hero = ("Not seen" if (ok and _err == "not_advertising") else
+                "Glowing" if (ok and not _err and state.get("power")) else
+                ("Ready" if ok else "Needs help"))
         draw.ellipse((24, 96, 42, 114), fill=col)
         draw.text((52, 105), hero,
                   font=_font(disp, "ArialB.TTF", 30, fallback="Arial.ttf"), fill=VIKINGC_INK, anchor="lm")
         if rgb_val:
             cxg, cyg = W - 52, 112
-            for r, a in ((34, 36), (27, 60), (21, 110)):
-                glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-                ImageDraw.Draw(glow).ellipse((cxg - r, cyg - r, cxg + r, cyg + r),
-                                             fill=(rgb_val[0], rgb_val[1], rgb_val[2], a))
-                base_img = image.convert("RGBA"); base_img.alpha_composite(glow)
-                image.paste(base_img.convert(image.mode))
+            glow = _VIKINGC_ART_CACHE.get(("lamp_glow", tuple(rgb_val)))
+            if glow is None:
+                glow = Image.new("RGBA", (69, 69), (0, 0, 0, 0))
+                gd = ImageDraw.Draw(glow)
+                for r, a in ((34, 36), (27, 60), (21, 110)):
+                    gd.ellipse((34 - r, 34 - r, 34 + r, 34 + r),
+                               fill=(rgb_val[0], rgb_val[1], rgb_val[2], a))
+                if len(_VIKINGC_ART_CACHE) > 64:
+                    _VIKINGC_ART_CACHE.clear()
+                _VIKINGC_ART_CACHE[("lamp_glow", tuple(rgb_val))] = glow
+            image.paste(glow, (cxg - 34, cyg - 34), glow)
             draw.ellipse((cxg - 17, cyg - 17, cxg + 17, cyg + 17),
                          fill=tuple(rgb_val), outline=(255, 240, 220), width=2)
         health = st.get("health") or ("Alexa can reach your lamp" if ok else "Check Pi and lamp power")
-        draw.text((24, 136), clip_text(_font(disp, "Arial.ttf", 13, fallback="ArialB.TTF"), health, W - 48),
-                  font=_font(disp, "Arial.ttf", 13, fallback="ArialB.TTF"), fill=VIKINGC_INK, anchor="lm")
+        draw.text((24, 136), clip_text(_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"), health, W - 48),
+                  font=_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"), fill=VIKINGC_INK, anchor="lm")
         # Inferred lamp state line
         bits = []
         if state.get("power") is True:
@@ -3659,15 +4030,27 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         bt = st.get("bt_held")
         bt_txt = "held (app?)" if bt else ("free" if bt is False else "unknown")
         _rssi = st.get("rssi") or {}
-        if _rssi.get("dbm") is not None:
-            sig_txt = f"{_rssi['dbm']} dBm · {_rssi.get('quality') or ''}".strip()
+        _median = _rssi.get("median_dbm")
+        _med_txt = f" · med {bucket_dbm(_median)}" if isinstance(_median, (int, float)) else ""
+        if _rssi.get("stale"):
+            # Aged-out sample: say stale, quote median as history only
+            # (last_dbm is in the API/web card; the row is too narrow).
+            sig_txt = "stale" + (_med_txt if _med_txt else
+                                 (f" · last {bucket_dbm(_rssi['last_dbm'])}"
+                                  if _rssi.get("last_dbm") is not None else ", no sample"))
+            sig_tone = "warn"
+        elif _rssi.get("dbm") is not None:
+            sig_txt = (f"{bucket_dbm(_rssi['dbm'])} {_rssi.get('quality') or ''}".strip()
+                       + _med_txt) if _med_txt else \
+                f"{bucket_dbm(_rssi['dbm'])} dBm · {_rssi.get('quality') or ''}".strip()
             sig_tone = "good" if _rssi["dbm"] >= -75 else ("warn" if _rssi["dbm"] >= -85 else "bad")
         elif st.get("bt_rssi") is not None:
-            sig_txt = f"{st['bt_rssi']} dBm {rssi_quality(st['bt_rssi']) or ''}".strip()
+            sig_txt = f"{bucket_dbm(st['bt_rssi'])} dBm {rssi_quality(st['bt_rssi']) or ''}".strip()
             sig_tone = "ink"
         else:
             sig_txt = "measuring..."
             sig_tone = "ink"
+        seen_txt, seen_tone = _lamp_seen_text(st)
         paired_at = st.get("paired_at")
         if paired_at:
             when = datetime.fromtimestamp(paired_at, _DISPLAY_TZ) if _DISPLAY_TZ else datetime.fromtimestamp(paired_at)
@@ -3683,28 +4066,30 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
         temp = facts.get("cpu_temp_c")
         rows = (
             ("Signal", sig_txt, sig_tone),
+            ("Seen", seen_txt, seen_tone),
             ("Bridge", bridge_txt, "good" if st.get("bridge") else "bad"),
             ("Bluetooth", bt_txt + "  ..9A:CF", "warn" if bt else "ink"),
             ("Alexa paired", pair_txt, "ink"),
             ("Backup", backup_txt, "ink"),
-            ("Pi temp", f"{temp:.0f}\u00b0C" if temp is not None else "?", "ink"),
+            ("Pi temp", f"{bucket_temp_c(temp)}\u00b0C" if temp is not None else "?", "ink"),
         )
         _rrect(draw, (10, 182, W - 10, 336), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
-        y = 198
-        lab_f = _font(disp, "ArialB.TTF", 12, fallback="Arial.ttf")
+        y = 196
+        lab_f = _font(disp, "ArialB.TTF", 14, fallback="Arial.ttf")
         val_f = _font(disp, "ArialB.TTF", 15, fallback="Arial.ttf")
         for lab, val, tn in rows:
             draw.text((22, y), lab, font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lm")
             c = VIKINGC_INK if tn == "ink" else _c(disp, draw, tn)
-            draw.text((W - 22, y), clip_text(val_f, val, 185), font=val_f, fill=c, anchor="rm")
+            draw.text((W - 22, y), clip_text(val_f, val, 165 if lab == "Signal" else 185),
+                      font=val_f, fill=c, anchor="rm")
             if lab == "Signal":
-                bars = (_rssi.get("bars") if _rssi else rssi_bars(st.get("bt_rssi"))) or 0
+                bars = 0 if _rssi.get("stale") else ((_rssi.get("bars") if _rssi else rssi_bars(st.get("bt_rssi"))) or 0)
                 for i in range(4):
                     bh = 5 + i * 3
                     bx = 92 + i * 9
                     _rrect(draw, (bx, y + 7 - bh, bx + 6, y + 7), 2,
                            fill=_c(disp, draw, sig_tone) if i < bars else VIKINGC_BORDER)
-            y += 24
+            y += 21
         # Recent commands
         _rrect(draw, (10, 344, W - 10, 408), 11, fill=VIKINGC_CARD, outline=VIKINGC_BORDER, width=1)
         draw.text((22, 350), "RECENTLY", font=lab_f, fill=VIKINGC_GOLD_DIM, anchor="lt")
@@ -3725,14 +4110,22 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
                 hy += 15
         else:
             draw.text((22, 368), "Ask Alexa for a color", font=val_f, fill=VIKINGC_DIM, anchor="lt")
-            draw.text((22, 386), "2-5s lag is normal (BLE connect)", font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"),
+            draw.text((22, 386), "2-5s lag is normal (BLE connect)", font=_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"),
                       fill=VIKINGC_DIM, anchor="lt")
         # Effects hint (upstream reserved-color trick)
-        _hint = "Weak signal: move lamp or Pi closer" if (_rssi.get("dbm") is not None and _rssi["dbm"] < -85) else "Teach Alexa: magic forward = hue 269 sat 100"
-        draw.text((W / 2, 420), _hint,
-                  font=_font(disp, "ArialB.TTF", 13, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
-        draw.text((W / 2, 436), "Close Magic Lantern app if lamp ignores Alexa",
-                  font=_font(disp, "Arial.ttf", 12, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="mm")
+        if st.get("error_class") == "not_advertising":
+            _hint = "Check lamp power, close Magic Lantern app"
+        elif _rssi.get("stale"):
+            _hint = "Signal stale: lamp not heard lately"
+        elif _rssi.get("dbm") is not None and _rssi["dbm"] < -85:
+            _hint = "Weak signal: move lamp closer"
+        else:
+            _hint = "Teach Alexa: magic forward"
+        draw.text((W / 2, 420), clip_text(_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"), _hint, W - 24),
+                  font=_font(disp, "ArialB.TTF", 14, fallback="Arial.ttf"), fill=VIKINGC_GOLD, anchor="mm")
+        draw.text((W / 2, 436), clip_text(_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"),
+                                          "Close Magic Lantern app if lamp ignores Alexa", W - 24),
+                  font=_font(disp, "Arial.ttf", 14, fallback="ArialB.TTF"), fill=VIKINGC_DIM, anchor="mm")
         _vikingc_footer(disp, draw, W, H, 3, hdr, net)
         _vikingc_ornaments(disp, image, W, H)
         return
@@ -3740,74 +4133,177 @@ def render_lamp(disp, image, draw, W, H, facts=None, hdr=None, net=None):
     inset = PP_AVATAR_INSET
     status_bot = draw_status_bar(disp, draw, W, H, PAGE_LAMP, net, hdr)
     title_top = draw_title_bar(disp, image, draw, W, H, subtitle="LAMP", hdr=hdr)
-    col = _c(disp, draw, "good") if ok else _c(disp, draw, "bad")
-    draw.text((inset, status_bot + 16), "ONLINE" if ok else "OFFLINE",
+    _err_ls = st.get("error_class")
+    col = (_c(disp, draw, "warn") if (ok and _err_ls) else
+           _c(disp, draw, "good") if ok else _c(disp, draw, "bad"))
+    draw.text((inset, status_bot + 16),
+              "NOT SEEN" if (ok and _err_ls == "not_advertising") else
+              ("ONLINE" if ok else "OFFLINE"),
               font=_font(disp, "ArialB.TTF", 30, fallback="Arial.ttf"), fill=col)
     bt = st.get("bt_held")
+    _seen_txt, _seen_tone = _lamp_seen_text(st)
+    _err_txt = _lamp_error_words(st.get("error_class"), st.get("consecutive_misses"))
+    _rssi_ls = st.get("rssi") or {}
     rows = [
         ("Bridge", "running" if st.get("bridge") else "down", "good" if st.get("bridge") else "bad"),
         ("Matter 5541", "listening" if st.get("matter") else "silent", "good" if st.get("matter") else "bad"),
         ("Bluetooth", "held" if bt else ("free" if bt is False else "unknown"), "ink"),
-        ("Last", st.get("last") or "none seen yet", "ink"),
+        ("Seen", _seen_txt, _seen_tone),
+        ("Signal", ("stale, last %s dBm" % bucket_dbm(_rssi_ls["last_dbm"])
+                    if _rssi_ls.get("stale") and _rssi_ls.get("last_dbm") is not None
+                    else ("%s dBm" % bucket_dbm(_rssi_ls["dbm"])
+                          if _rssi_ls.get("dbm") is not None else "measuring...")),
+         "warn" if _rssi_ls.get("stale") else "ink"),
+        ("Last", _err_txt or st.get("last") or "none seen yet",
+         "warn" if _err_txt else "ink"),
     ]
     _draw_rows(disp, draw, rows, inset, W - inset, status_bot + 64, 24, 110,
                _font(disp, "Arial.ttf", 14), _font(disp, "ArialB.TTF", 15))
 
 
-def paint_key(disp, page, W, H, facts_cache=None):
-    """Compact fingerprint of what the glass would show this frame.
+def _facts(facts_cache, name):
+    """Facts for a page without forcing unrelated refreshes.
 
-    Used by the fb0 path to skip Pillow re-render + blit when nothing changed.
-    Includes minute-of-day so the footer clock still advances.
+    Real FactsCache: get() triggers a stale refresh for that name only.
+    Preview/test stubs only implement get(); peek() is optional.
+    """
+    if facts_cache is None:
+        return {}
+    try:
+        return facts_cache.get(name) or {}
+    except Exception:
+        return {}
+
+
+def paint_key(disp, page, W, H, facts_cache=None, ambient=False):
+    """Page-scoped fingerprint of what the glass would show this frame.
+
+    Used by the fb0 path to skip Pillow re-render + blit when nothing
+    changed. Each page keys only on what it actually draws: Dashboard is
+    not repainted by System temp/load, Network interfaces, or Lamp
+    internals (the old key included all of them, plus lamp_status() on
+    every frame, so the Dashboard repainted whenever anything anywhere
+    moved). Noisy metrics are bucketed the same way they are displayed
+    (temp 2 °C, load 0.1, dBm 5), and the minute is included only where
+    a clock or an "x ago" duration is on screen.
     """
     sd = disp.shared_data
-    hdr = _hdr(facts_cache) or {}
-    net = _net(facts_cache) or {}
-    sysf = (facts_cache.get("system") if facts_cache else {}) or {}
-    tiles = tuple(short_stat(getattr(sd, k, 0)) for k, *_ in TILES)
-    deltas = tuple(sorted(_track_deltas(sd).items()))
-    prog = level_progress(sd)
-    prog_r = None if prog is None else int(prog * 100)
-    status = str(_status(sd) or "")
-    manual = _dashboard_mode(sd)[0]
-    says = str(getattr(sd, "ragnarsays", "") or "")[:80]
+    portrait = int(W) < int(H)
     now = _local_now()
     minute = now.strftime("%Y%m%d%H%M")
-    # Round noisy metrics so 52.1 vs 52.4 does not thrash the key.
-    temp = sysf.get("cpu_temp_c")
-    temp_r = None if temp is None else round(float(temp))
-    load = sysf.get("load") or (0.0, 0.0, 0.0)
-    load_r = tuple(round(float(x), 1) for x in load[:3])
-    mem_r = int((sysf.get("mem_used") or 0) // (16 * 1024 * 1024))  # 16 MiB buckets
-    disk_r = int((sysf.get("disk_used") or 0) // (256 * 1024 * 1024))
+
+    if page == PAGE_NETWORK:
+        hdr, net = _facts(facts_cache, "header"), _facts(facts_cache, "network")
+        return (
+            page, int(W), int(H),
+            net.get("hostname") or "", net.get("ssid") or hdr.get("ssid") or "",
+            bucket_dbm(hdr.get("dbm")), net.get("lan_ip") or "",
+            net.get("tailscale_ip") or "", net.get("gateway") or "",
+            tuple(net.get("dns") or ()),
+            tuple((i.get("name"), i.get("ip"), i.get("state"))
+                  for i in (net.get("interfaces") or [])),
+            hdr.get("battery_pct"), hdr.get("charging"),
+            None if portrait else minute,  # landscape status bar has a clock
+        )
+
+    if page == PAGE_SYSTEM:
+        hdr = _facts(facts_cache, "header")
+        net = _facts(facts_cache, "network")
+        sysf = _facts(facts_cache, "system")
+        return (
+            page, int(W), int(H),
+            bucket_temp_c(sysf.get("cpu_temp_c")), bucket_load(sysf.get("load")),
+            sysf.get("cpus"),
+            int((sysf.get("mem_used") or 0) // (16 * 1024 * 1024)),
+            int((sysf.get("mem_total") or 0) // (16 * 1024 * 1024)),
+            int((sysf.get("disk_used") or 0) // (256 * 1024 * 1024)),
+            int((sysf.get("disk_total") or 0) // (256 * 1024 * 1024)),
+            sysf.get("throttled"), sysf.get("throttled_hist"),
+            sysf.get("ragnar_service"), sysf.get("version"),
+            int(sysf.get("uptime_s") or 0) // 60,
+            net.get("lan_ip") or "", hdr.get("ssid") or net.get("ssid") or "",
+            bucket_dbm(hdr.get("dbm")),
+            hdr.get("battery_pct"), hdr.get("charging"),
+            None if portrait else minute,
+        )
+
+    if page == PAGE_LAMP:
+        hdr = _facts(facts_cache, "header")
+        sysf = _facts(facts_cache, "system")
+        st = lamp_status()
+        state = st.get("state") or {}
+        rssi = st.get("rssi") or {}
+        return (
+            page, int(W), int(H), minute,  # "x ago" durations on this page
+            bool(st.get("ok")), bool(st.get("known")), bool(st.get("bridge")),
+            bool(st.get("matter")), st.get("bt_held"),
+            bucket_dbm(rssi.get("dbm") if rssi.get("dbm") is not None else st.get("bt_rssi")),
+            rssi.get("quality"), st.get("health") or "", st.get("last") or "",
+            state.get("power"), state.get("color"), state.get("level"),
+            state.get("effect"), tuple(state.get("rgb") or ()),
+            int(state.get("at") or 0) // 60,
+            tuple((e.get("cmd"), e.get("ok"), int(e.get("at") or 0) // 60,
+                   e.get("dur_s")) for e in (st.get("history") or [])),
+            int(st.get("paired_at") or 0) // 86400,
+            int(st.get("backup_age_s") or 0) // 3600 if st.get("backup_age_s") is not None else None,
+            int(st.get("bridge_uptime_s") or 0) // 60 if st.get("bridge_uptime_s") is not None else None,
+            st.get("restarts"),
+            bucket_temp_c(sysf.get("cpu_temp_c")),
+            hdr.get("battery_pct"), hdr.get("charging"),
+            None if portrait else (hdr.get("ssid") or ""),
+            # Status v2 truth: misses/error/stale/median/last-seen repaint
+            st.get("consecutive_misses"), st.get("error_class"),
+            bool(rssi.get("stale")), bucket_dbm(rssi.get("median_dbm")),
+            bucket_dbm(rssi.get("last_dbm")) if rssi.get("stale") else None,
+            int(st.get("last_seen_at") or 0) // 60,
+            st.get("queue_depth"), st.get("worker_restarts"),
+        )
+
+    # Dashboard (default). Ambient keys on the redacted view only, so a
+    # cred/vuln/attack change behind the redaction does not repaint.
+    hdr = _facts(facts_cache, "header")
+    tiles = tuple(
+        "––" if (ambient and k in AMBIENT_REDACTED_KEYS) else short_stat(getattr(sd, k, 0))
+        for k, *_ in TILES
+    )
+    deltas = tuple(sorted(
+        (k, v) for k, v in _track_deltas(sd).items()
+        if not (ambient and k in AMBIENT_REDACTED_KEYS)
+    ))
+    prog = level_progress(sd)
+    status = ambient_status_label(_status(sd)) if ambient else str(_status(sd) or "")
+    says = AMBIENT_SAYS if ambient else str(getattr(sd, "ragnarsays", "") or "")[:80]
     return (
-        page, int(W), int(H), tiles, deltas, prog_r, status, manual, says, minute,
-        _header_is_greeting(now) if page == PAGE_DASHBOARD else None,
-        hdr.get("ssid") or "", hdr.get("dbm"), hdr.get("battery_pct"), hdr.get("charging"),
-        net.get("lan_ip") or "", net.get("tailscale_ip") or "", net.get("gateway") or "",
-        tuple(net.get("dns") or ()),
-        tuple((i.get("name"), i.get("ip"), i.get("state")) for i in (net.get("interfaces") or [])),
-        temp_r, load_r, mem_r, disk_r,
-        sysf.get("throttled"), sysf.get("throttled_hist"),
-        sysf.get("ragnar_service"), sysf.get("version"),
-        int(sysf.get("uptime_s") or 0) // 60,  # minute buckets
-        # selected Freydis frame, so a pose/expression change (every 2-8 s) redraws
+        PAGE_DASHBOARD, int(W), int(H), bool(ambient), tiles, deltas,
+        None if prog is None else int(prog * 100),
+        status, _dashboard_mode(sd)[0], says, minute,
+        _header_is_greeting(now),
+        "" if ambient else (hdr.get("ssid") or ""),
+        # Portrait Dashboard draws no bars/dBm/battery/IP; landscape chrome does.
+        None if portrait else bucket_dbm(hdr.get("dbm")),
+        None if portrait else hdr.get("battery_pct"),
+        None if portrait else hdr.get("charging"),
         _vikingc_frame_name(sd) if (int(W), int(H)) == tuple(PORTRAIT) else None,
-        tuple(sorted((k, str(v)) for k, v in lamp_status().items())),
     )
 
 
-def render_page(disp, page, image, draw, W, H, facts_cache=None):
-    hdr, net = _hdr(facts_cache), _net(facts_cache)
+def render_page(disp, page, image, draw, W, H, facts_cache=None, ambient=False):
+    """Render one page, fetching only the facts that page draws."""
     if page == PAGE_NETWORK:
-        return render_network(disp, image, draw, W, H, net, hdr)
+        return render_network(disp, image, draw, W, H,
+                              _facts(facts_cache, "network"),
+                              _facts(facts_cache, "header"))
     if page == PAGE_SYSTEM:
-        facts = facts_cache.get("system") if facts_cache else {}
-        return render_system(disp, image, draw, W, H, facts, hdr, net)
+        return render_system(disp, image, draw, W, H,
+                             _facts(facts_cache, "system"),
+                             _facts(facts_cache, "header"),
+                             _facts(facts_cache, "network"))
     if page == PAGE_LAMP:
-        facts = facts_cache.get("system") if facts_cache else {}
-        return render_lamp(disp, image, draw, W, H, facts, hdr, net)
-    return render_dashboard(disp, image, draw, W, H, facts_cache)
+        return render_lamp(disp, image, draw, W, H,
+                           _facts(facts_cache, "system"),
+                           _facts(facts_cache, "header"),
+                           {})
+    return render_dashboard(disp, image, draw, W, H, facts_cache, ambient=ambient)
 
 
 def render_stopped_frame(size=LANDSCAPE, fontdir=None, note=None, title="Ragnar stopped", title_color=None):

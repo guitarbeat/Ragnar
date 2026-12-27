@@ -1968,9 +1968,9 @@
           <span><i style="background:#f8f7ff"></i>stars</span>
         </div>
         <button class="sv-diag-btn" type="button" title="Open full wardriving GPS diagnostics"><span class="sv-dg-ic" aria-hidden="true">🛰</span><span class="sv-dg-tx">GPS Diagnostics</span></button>
-        <button class="sv-snap" type="button" title="Save PNG snapshot">📷</button>
-        <button class="sv-vr" type="button" title="Side-by-side 3D (Quest 3 / SBS)">🥽</button>
-        <button class="sv-close" title="Close (Esc)">✕</button>
+        <button class="sv-snap" type="button" title="Save PNG snapshot" aria-label="Save PNG snapshot">📷</button>
+        <button class="sv-vr" type="button" title="Side-by-side 3D (Quest 3 / SBS)" aria-label="Enter VR / side-by-side 3D view">🥽</button>
+        <button class="sv-close" title="Close (Esc)" aria-label="Close sky view">✕</button>
       </div>
       <div class="sv-stage">
         <div class="sv-controls">
@@ -2049,7 +2049,19 @@
     if (snapBtn) snapBtn.addEventListener('click', saveSnapshot);
     const vrBtn = overlay.querySelector('.sv-vr');
     if (vrBtn) {
-      vrBtn.addEventListener('click', () => {
+      vrBtn.addEventListener('click', async () => {
+        // VR code loads on first use, not with the dashboard/sky view.
+        if (!window.RagnarSkyViewVR) {
+          try {
+            await new Promise((resolve, reject) => {
+              const el = document.createElement('script');
+              el.src = '/assets/skyview_vr.5c0365e7fcd1.min.js';
+              el.onload = resolve;
+              el.onerror = reject;
+              document.head.appendChild(el);
+            });
+          } catch (e) { console.warn('[SkyViewVR] failed to load', e); return; }
+        }
         if (window.RagnarSkyViewVR && typeof window.RagnarSkyViewVR.enter === 'function') {
           window.RagnarSkyViewVR.enter({
             lat: lastData.lat, lon: lastData.lon,

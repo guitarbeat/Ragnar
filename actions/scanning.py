@@ -62,7 +62,7 @@ except ImportError:
     nmap_logger = None
 from db_manager import get_db
 
-logger = Logger(name="scanning.py", level=logging.DEBUG)
+logger = Logger(name="scanning.py", level=logging.INFO)
 
 b_class = "NetworkScanner"
 b_module = "scanning"
@@ -2857,29 +2857,22 @@ class NetworkScanner:
             else:
                 # Read WiFi network file with robust error handling
                 wifi_entries = []
+                wifi_headers = []
+                # Stdlib csv only: importing pandas here held ~40 MB in the
+                # long-lived process after a single deep scan. Malformed
+                # rows (wrong field count) are skipped, values normalised
+                # to strings so downstream .strip() calls are safe.
                 try:
-                    # Try pandas first (handles malformed rows)
-                    import pandas as pd
-                    try:
-                        df = pd.read_csv(wifi_network_file, on_bad_lines='warn', encoding='utf-8', encoding_errors='ignore')
-                    except TypeError:  # pandas < 1.3
-                        df = pd.read_csv(wifi_network_file, on_bad_lines='skip', encoding='utf-8', encoding_errors='ignore')
-                    
-                    wifi_headers = list(df.columns)
-                    wifi_entries = df.to_dict('records')
-                except Exception as pandas_error:
-                    self.logger.warning(f"Pandas CSV read failed, falling back to csv module: {pandas_error}")
-                    # Fallback to csv module with line-by-line error handling
-                    with open(wifi_network_file, 'r', encoding='utf-8', errors='ignore') as file:
+                    with open(wifi_network_file, 'r', newline='', encoding='utf-8', errors='ignore') as file:
                         reader = csv.DictReader(file)
-                        wifi_headers = reader.fieldnames
-                        
-                        for line_num, row in enumerate(reader, start=2):  # Start at 2 (after header)
-                            try:
-                                wifi_entries.append(row)
-                            except Exception as row_error:
-                                self.logger.warning(f"Skipping malformed row {line_num} in WiFi file: {row_error}")
+                        wifi_headers = reader.fieldnames or []
+                        for line_num, row in enumerate(reader, start=2):
+                            if None in row or any(v is None for v in row.values()):
+                                self.logger.warning(f"Skipping malformed row {line_num} in WiFi file")
                                 continue
+                            wifi_entries.append({k: (v or '') for k, v in row.items()})
+                except Exception as csv_error:
+                    self.logger.warning(f"WiFi CSV read failed: {csv_error}")
                 
                 # Find the entry for this IP
                 target_entry = None

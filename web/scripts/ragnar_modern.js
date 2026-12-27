@@ -45,6 +45,92 @@ let releaseGateResolver = null;
 let releaseGatePendingPromise = null;
 let threatIntelStatusFilter = 'open';
 
+// ── Lazy heavy assets ────────────────────────────────────────────────────────
+// xterm, SkyView/VR, the kiosk keyboard, d3 and Leaflet used to load on every
+// dashboard open. They now load on first use (terminal tab, sky view, map,
+// kiosk/touch keyboard) from the gzip-serving catch-all routes; the hashed
+// URLs below are rewritten by scripts/build_web_assets.py.
+const _LAZY_ASSETS = {
+    xtermCss: '/vendor/xterm.css',
+    xterm: '/vendor/xterm.js',
+    xtermFit: '/vendor/xterm-addon-fit.js',
+    d3: '/vendor/d3.min.js',
+    leafletCss: '/vendor/leaflet/leaflet.css',
+    leaflet: '/vendor/leaflet/leaflet.js',
+    markerCss: '/vendor/leaflet/markercluster/MarkerCluster.css',
+    markerDefaultCss: '/vendor/leaflet/markercluster/MarkerCluster.Default.css',
+    markerCluster: '/vendor/leaflet/markercluster/leaflet.markercluster.js',
+    skyview: '/assets/skyview.6f610f00de19.min.js',
+    keyboard: '/assets/kiosk_keyboard.1d8fb64e4456.min.js',
+};
+const _lazyPromises = {};
+function _loadScriptOnce(url) {
+    if (!_lazyPromises[url]) {
+        _lazyPromises[url] = new Promise((resolve, reject) => {
+            const el = document.createElement('script');
+            el.src = url;
+            el.onload = () => resolve();
+            el.onerror = () => { delete _lazyPromises[url]; reject(new Error('Failed to load ' + url)); };
+            document.head.appendChild(el);
+        });
+    }
+    return _lazyPromises[url];
+}
+function _loadStyleOnce(url) {
+    if (!_lazyPromises[url]) {
+        _lazyPromises[url] = new Promise((resolve) => {
+            const el = document.createElement('link');
+            el.rel = 'stylesheet';
+            el.href = url;
+            el.onload = () => resolve();
+            el.onerror = () => resolve();  // styling is best-effort; JS still works
+            document.head.appendChild(el);
+        });
+    }
+    return _lazyPromises[url];
+}
+async function _ensureXterm() {
+    if (typeof Terminal !== 'undefined' && typeof FitAddon !== 'undefined') return;
+    await _loadStyleOnce(_LAZY_ASSETS.xtermCss);
+    await _loadScriptOnce(_LAZY_ASSETS.xterm);
+    await _loadScriptOnce(_LAZY_ASSETS.xtermFit);
+}
+async function _ensureSkyView() {
+    if (!window.RagnarSkyView) await _loadScriptOnce(_LAZY_ASSETS.skyview);
+    return window.RagnarSkyView;
+}
+async function _ensureD3() {
+    if (typeof d3 === 'undefined') await _loadScriptOnce(_LAZY_ASSETS.d3);
+}
+async function _ensureLeaflet() {
+    if (typeof L !== 'undefined' && L.markerClusterGroup) return;
+    await Promise.all([
+        _loadStyleOnce(_LAZY_ASSETS.leafletCss),
+        _loadStyleOnce(_LAZY_ASSETS.markerCss),
+        _loadStyleOnce(_LAZY_ASSETS.markerDefaultCss),
+    ]);
+    await _loadScriptOnce(_LAZY_ASSETS.leaflet);
+    await _loadScriptOnce(_LAZY_ASSETS.markerCluster);
+}
+// On-screen keyboard: only fetch it when it would actually enable itself
+// (same predicate as kiosk_keyboard.js: ?osk=1, or kiosk + touch).
+(function _maybeLoadKioskKeyboard() {
+    try {
+        const qs = new URLSearchParams(location.search);
+        if (qs.get('kiosk') === '1') sessionStorage.setItem('ragnarKiosk', '1');
+        if (qs.has('osk')) sessionStorage.setItem('ragnarOsk', qs.get('osk') === '0' ? '0' : '1');
+        const stored = (k) => { try { return sessionStorage.getItem(k); } catch (e) { return null; } };
+        const kiosk = qs.get('kiosk') === '1' || stored('ragnarKiosk') === '1';
+        const osk = qs.has('osk') ? (qs.get('osk') === '0' ? '0' : '1') : stored('ragnarOsk');
+        const touch = (navigator.maxTouchPoints || 0) > 0 ||
+            (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+        if (osk === '1' || (kiosk && osk !== '0' && touch)) {
+            _loadScriptOnce(_LAZY_ASSETS.keyboard).catch(() => { /* keyboard is optional */ });
+        }
+    } catch (e) { /* storage/URL quirks must never block the dashboard */ }
+})();
+
+
 // ── Credential Table state ──────────────────────────────────────
 let credentialsCache = null;
 let credServiceFilter = 'all';
@@ -1088,7 +1174,7 @@ function _setRusenseActive(name) {
 function loadRusenseLoader() {
     if (_rusenseLoader) return Promise.resolve(_rusenseLoader);
     if (!_rusenseLoading) {
-        _rusenseLoading = import('/web/rusense/app/loader.js?v=20260819-nodecal3')
+        _rusenseLoading = import('/rusense/app/loader.js?v=20260819-nodecal3')
             .then(m => { _rusenseLoader = m; return m; })
             .catch(err => { _rusenseLoading = null; throw err; });
     }
@@ -1434,11 +1520,15 @@ function _termFitRetry(tries) {
 }
 
 let _termWatchdog = null;
-function initTerminal() {
+async function initTerminal() {
     const mount = document.getElementById('xterm-mount');
     const status = document.getElementById('terminal-status');
     if (!mount) return;
     const setStatus = (html) => { if (status) status.innerHTML = html; };
+    if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
+        setStatus('<span class="text-gray-400">Loading terminal…</span>');
+        try { await _ensureXterm(); } catch (e) { /* handled below */ }
+    }
     if (typeof Terminal === 'undefined' || typeof FitAddon === 'undefined') {
         setStatus('<span class="text-red-400">Terminal library failed to load. Reload the page; if it persists the vendored xterm assets are missing.</span>');
         return;
@@ -1577,6 +1667,8 @@ function showTab(tabName) {
     document.querySelectorAll('.nav-btn, [data-tab]').forEach(btn => {
         btn.classList.remove('bg-Ragnar-600');
         btn.classList.add('text-gray-300', 'hover:text-white', 'hover:bg-gray-700');
+        if (btn.getAttribute('data-tab') === tabName) btn.setAttribute('aria-current', 'page');
+        else btn.removeAttribute('aria-current');
     });
 
     const selectedTab = document.getElementById(`${tabName}-tab`);
@@ -30103,6 +30195,8 @@ function _pushLogEntry(entry) {
 // part of the same feed under the "Actions" source, so it filters and renders
 // exactly like every other line.
 function addConsoleMessage(message, type = 'info') {
+    const live = document.getElementById('ui-live-region');
+    if (live) live.textContent = String(message == null ? '' : message);
     _pushLogEntry({
         tsLabel: new Date().toLocaleTimeString(),
         source: 'Actions',
@@ -35047,15 +35141,41 @@ function sortProcesses(sortBy) {
         });
 }
 
+// Status v2 truth bits (misses / last seen / stale signal / plain error).
+// Callers assign these via textContent only, never innerHTML.
+function _lampErrorWords(cls) {
+    return {
+        not_advertising: 'lamp not seen (power, range, or app?)',
+        connect_timeout: 'lamp seen, connect timed out',
+        write_failed: 'lamp refused the command',
+        worker_timeout: 'bridge worker timed out',
+        unknown: 'last lamp command failed',
+    }[cls] || '';
+}
+function _lampTruthBits(d) {
+    const bits = [];
+    if (d.consecutive_misses != null)
+        bits.push(d.consecutive_misses + (d.consecutive_misses === 1 ? ' miss' : ' misses'));
+    if (d.last_seen_at) bits.push('seen ' + _lampAge(d.last_seen_at));
+    else if (d.schema_version >= 2) bits.push('never seen');
+    if (d.rssi_stale)
+        bits.push('signal stale' + (d.rssi_last_dbm != null ? ' (last ' + d.rssi_last_dbm + ' dBm)' : ''));
+    if (d.rssi_median_dbm != null) bits.push('median ' + Math.round(d.rssi_median_dbm) + ' dBm');
+    const err = _lampErrorWords(d.error_class);
+    if (err) bits.push(err);
+    return bits;
+}
 function fetchLampStatus() {
     fetch('/api/lamp/status').then(r => r.json()).then(d => {
         const s = document.getElementById('lamp-card-status');
         const sub = document.getElementById('lamp-card-details');
         if (!s || !sub) return;
         s.textContent = d.running ? 'Online' : 'Offline';
+        const truth = _lampTruthBits(d);
         sub.textContent = d.running
             ? ('Matter ' + (d.udp_5541_listening ? 'listening' : 'not listening')
-               + (d.rssi_dbm != null ? ' · ' + d.rssi_dbm + ' dBm ' + (d.rssi_quality || '') : '')
+               + (!d.rssi_stale && d.rssi_dbm != null ? ' · ' + d.rssi_dbm + ' dBm ' + (d.rssi_quality || '') : '')
+               + (truth.length ? ' · ' + truth.join(' · ') : '')
                + (d.last_command ? ' · ' + d.last_command : ''))
             : 'matter-lamp container not running';
         sub.title = sub.textContent;
@@ -35079,20 +35199,28 @@ function _lampRender(d) {
     set('lamp-page-state', online ? 'Online' : 'Offline');
     const dot = document.getElementById('lamp-page-dot');
     if (dot) dot.className = 'w-5 h-5 rounded-full shrink-0 ' + (online ? 'bg-green-500 pulse-glow' : 'bg-red-500');
-    set('lamp-page-sub', online
-        ? 'Alexa can reach the lamp through the Matter bridge.'
-        : 'Bridge container is not running. Alexa cannot reach the lamp.');
+    const errWords = _lampErrorWords(d.error_class);
+    set('lamp-page-sub', !online
+        ? 'Bridge container is not running. Alexa cannot reach the lamp.'
+        : (errWords
+            ? 'Bridge is up, but ' + errWords + '. Alexa commands may fail.'
+            : 'Alexa can reach the lamp through the Matter bridge.'));
     set('lamp-page-bridge', online ? 'Running' : (d.container_status || 'Down'));
     set('lamp-page-bridge-sub', 'Matter port 5541 ' + (d.udp_5541_listening ? 'listening' : 'not listening')
         + (d.restarts ? ' · ' + d.restarts + ' restarts' : ''));
-    set('lamp-page-bt', d.rssi_dbm != null ? d.rssi_dbm + ' dBm ' + (d.rssi_quality || '') : (d.bt_connected ? 'Held' : 'Free'));
+    set('lamp-page-bt', d.rssi_stale ? 'Stale'
+        : (d.rssi_dbm != null ? d.rssi_dbm + ' dBm ' + (d.rssi_quality || '') : (d.bt_connected ? 'Held' : 'Free')));
+    const truthBits = _lampTruthBits(d);
     set('lamp-page-bt-sub', (d.bt_connected
         ? 'Something holds the lamp. Close Magic Lantern if Alexa fails. '
         : 'Bluetooth free. ')
-        + (d.rssi_dbm != null
-            ? 'Signal ' + _lampAge(d.rssi_at) + ', range ' + d.rssi_min_dbm + ' to ' + d.rssi_max_dbm + ' dBm.'
-              + (d.rssi_dbm < -85 ? ' Weak: move lamp or Pi closer.' : '')
-            : 'Signal measuring.'));
+        + (d.rssi_stale
+            ? 'Signal is stale, not a fresh reading. '
+            : (d.rssi_dbm != null
+                ? 'Signal ' + _lampAge(d.rssi_at) + ', range ' + d.rssi_min_dbm + ' to ' + d.rssi_max_dbm + ' dBm.'
+                  + (d.rssi_dbm < -85 ? ' Weak: move lamp or Pi closer.' : '') + ' '
+                : 'Signal measuring. '))
+        + (truthBits.length ? truthBits.join(' · ') + '.' : ''));
     set('lamp-page-last', d.last_command || 'None yet');
     set('lamp-page-last-sub', d.last_result || ' ');
     set('lamp-page-pairing', _lampAge(d.data_mtime));
@@ -39919,14 +40047,17 @@ function _wdSkyPlot(sky) {
 
 // Open the fullscreen sky view (stars + satellites), seeded from the deep
 // diagnostics payload the panel already holds so the first frame isn't blank.
-function wdOpenSkyView() {
-    if (!window.RagnarSkyView) return;
+async function wdOpenSkyView() {
     const gps = (_wdDiagExtra && _wdDiagExtra.gps) || {};
-    window.RagnarSkyView.open({ sky: gps.sky || [], status: gps.status || {} });
+    try {
+        const skyView = await _ensureSkyView();
+        if (skyView) skyView.open({ sky: gps.sky || [], status: gps.status || {} });
+    } catch (e) { console.warn('[SkyView] failed to load', e); }
 }
 window.wdOpenSkyView = wdOpenSkyView;
 
 async function openWardrivingStarEgg() {
+    try { await _ensureSkyView(); } catch (e) { console.warn('[SkyView] failed to load', e); return; }
     if (!window.RagnarSkyView) return;
     let liveGps = null;
     try {
@@ -42572,7 +42703,7 @@ let _wdSelectedSessionId = null; // null = current/live session
 
 const _VIKING_ICON_HTML = `<img src="/web/images/ragnar.ico" alt="Ragnar" style="width:36px;height:48px;display:block;filter:drop-shadow(0 2px 3px rgba(0,0,0,0.5));">`;
 
-function toggleWardrivingMap() {
+async function toggleWardrivingMap() {
     const container = document.getElementById('wd-map-container');
     if (!container) return;
     _wdMapVisible = !_wdMapVisible;
@@ -42589,6 +42720,8 @@ function toggleWardrivingMap() {
     }
     if (_wdMapVisible) {
         if (!_wdMap) {
+            try { await _ensureLeaflet(); } catch (e) { console.warn('[Leaflet] failed to load', e); return; }
+            if (!_wdMapVisible || _wdMap) return;  // toggled off (or inited) while loading
             _wdMap = L.map('wd-map', { zoomControl: true }).setView([59.33, 18.07], 13);
             L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
                 maxZoom: 19,
@@ -45521,6 +45654,9 @@ function _showMapAiSpinner(show) {
 }
 
 async function loadNetworkMap() {
+    if (typeof d3 === 'undefined') {
+        try { await _ensureD3(); } catch (e) { /* handled below */ }
+    }
     if (typeof d3 === 'undefined') {
         document.getElementById('network-map-loading').innerHTML = '<p class="text-red-400">D3.js failed to load. Check your internet connection.</p>';
         return;

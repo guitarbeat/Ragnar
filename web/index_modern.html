@@ -4,25 +4,37 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <script src="/scripts/i18n/active.js"></script>
-    <script src="/scripts/i18n.js?v=20261104-i18n"></script>
+    <script src="/scripts/assets/i18n.5ef0b9b17f2d.min.js"></script>
     <title>Ragnar Cyberviking - Modern Dashboard</title>
     <link rel="icon" href="/web/images/ragnar.ico" type="image/x-icon">
     
     <!-- Tailwind CSS (local build) -->
-    <link rel="stylesheet" href="/css/tailwind.css">
-    <!-- Warm the RuSense island's stylesheet during page load so opening the
-         RuSense tab renders styled instantly (no unstyled "terminal" flash). -->
-    <link rel="preload" href="/web/rusense/assets/app.css" as="style">
+    <link rel="stylesheet" href="/css/assets/tailwind.8a04dfa35caa.min.css">
+    <!-- RuSense loads on first open of its tab (loader + stylesheet); no preload. -->
 
     <!-- Socket.IO Client (vendored locally for offline use + no third-party origin) -->
-    <script src="/web/vendor/socket.io.min.js"></script>
+    <script src="/vendor/socket.io.min.js"></script>
 
-    <!-- xterm.js (web terminal), vendored locally for offline use -->
-    <link rel="stylesheet" href="/web/vendor/xterm.css">
-    <script src="/web/vendor/xterm.js"></script>
-    <script src="/web/vendor/xterm-addon-fit.js"></script>
+    <!-- xterm.js loads lazily on first open of the Terminal tab (see _ensureXterm). -->
 
     <style>
+        /* Accessibility: visible focus, contrast, coarse targets, reduced motion. */
+        :focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+        /* Promote muted small text (gray-500/600 on dark slate fails AA at small sizes). */
+        .text-gray-500, .text-gray-600, .text-slate-500, .text-slate-600 { color: #9ca3af; }
+        .placeholder-gray-500::placeholder { color: #9ca3af; }
+        @media (pointer: coarse) {
+            .nav-btn, #mobile-menu button, #mobile-menu-btn, #lamp-tab button,
+            button[aria-label], .kpi-card { min-width: 44px; min-height: 44px; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+                scroll-behavior: auto !important;
+            }
+        }
         @keyframes pulse-glow {
             0%, 100% { box-shadow: 0 0 5px rgba(14, 165, 233, 0.5); }
             50% { box-shadow: 0 0 20px rgba(14, 165, 233, 0.8); }
@@ -769,15 +781,8 @@
             .wifi-fs-listwrap { flex: 0 0 30%; }
         }
     </style>
-    <!-- d3 v7.9.0 + Leaflet 1.9.4 + markercluster 1.5.3, vendored locally
-         (web/vendor/) so nothing loads from a third-party CDN: works offline in
-         the field and removes the cross-origin script/SRI exposure. -->
-    <script src="/web/vendor/d3.min.js"></script>
-    <link rel="stylesheet" href="/web/vendor/leaflet/leaflet.css"/>
-    <script src="/web/vendor/leaflet/leaflet.js"></script>
-    <link rel="stylesheet" href="/web/vendor/leaflet/markercluster/MarkerCluster.css"/>
-    <link rel="stylesheet" href="/web/vendor/leaflet/markercluster/MarkerCluster.Default.css"/>
-    <script src="/web/vendor/leaflet/markercluster/leaflet.markercluster.js"></script>
+    <!-- d3 + Leaflet + markercluster (vendored in web/vendor/) load lazily on
+         first open of the network / wardriving maps; see _ensureD3/_ensureLeaflet. -->
     <style>
         /* ---- Pass-3 cross-tab usability (Critiquito) ---- */
         /* Network: slim expandable scan drawers */
@@ -832,6 +837,7 @@
 </head>
 
 <body class="bg-gradient-to-br from-slate-900 via-slate-800 to-slate-900 text-white min-h-screen">
+    <div id="ui-live-region" class="sr-only" role="status" aria-live="polite"></div>
     
     <!-- Navigation -->
     <nav class="glass sticky top-0 z-50 border-b border-slate-700">
@@ -896,8 +902,8 @@
                 </div>
                 
                 <!-- Mobile Menu Button -->
-                <button id="mobile-menu-btn" class="hidden p-2 rounded-lg hover:bg-slate-700">
-                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <button id="mobile-menu-btn" class="hidden p-2 rounded-lg hover:bg-slate-700" aria-label="Open menu" aria-controls="mobile-menu">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path>
                     </svg>
                 </button>
@@ -946,7 +952,7 @@
             <!-- Stats Grid -->
             <div id="dash-kpi-grid" class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-8">
                 <!-- Targets Card -->
-                <div class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer" onclick="showTab('network')">
+                <button type="button" class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer text-left w-full" onclick="showTab('network')" aria-label="Targets, open Network tab">
                     <div class="flex items-start justify-between">
                         <div>
                             <p class="text-gray-400 text-sm">Targets</p>
@@ -979,10 +985,10 @@
                             </svg>
                         </div>
                     </div>
-                </div>
+                </button>
                 
                 <!-- Ports Card -->
-                <div class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer" onclick="showTab('network')">
+                <button type="button" class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer text-left w-full" onclick="showTab('network')" aria-label="Open ports, open Network tab">
                     <div class="flex items-start justify-between">
                         <div>
                             <p class="text-gray-400 text-sm">Open Ports</p>
@@ -995,10 +1001,10 @@
                             </svg>
                         </div>
                     </div>
-                </div>
+                </button>
                 
                 <!-- Vulnerabilities Card -->
-                <div class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer" onclick="showTab('threat-intel')">
+                <button type="button" class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer text-left w-full" onclick="showTab('threat-intel')" aria-label="Vulnerabilities, open Threat Intel tab">
                     <div class="flex items-start justify-between">
                         <div>
                             <p class="text-gray-400 text-sm">Vulnerabilities</p>
@@ -1011,10 +1017,10 @@
                             </svg>
                         </div>
                     </div>
-                </div>
+                </button>
                 
                 <!-- Credentials Card -->
-                <div class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer" onclick="showTab('discovered')">
+                <button type="button" class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer text-left w-full" onclick="showTab('discovered')" aria-label="Credentials, open Discovered tab">
                     <div class="flex items-start justify-between">
                         <div>
                             <p class="text-gray-400 text-sm">Credentials</p>
@@ -1027,7 +1033,7 @@
                             </svg>
                         </div>
                     </div>
-                </div>
+                </button>
 
                 <!-- Level Card -->
                 <div class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform">
@@ -1046,7 +1052,7 @@
                 </div>
 
                 <!-- Scanned Networks Card -->
-                <div class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer" onclick="showTab('networks')">
+                <button type="button" class="glass rounded-xl kpi-card px-4 py-3.5 sm:hover:scale-105 transition-transform cursor-pointer text-left w-full" onclick="showTab('networks')" aria-label="Scanned networks, open Network tab">
                     <div class="flex items-start justify-between">
                         <div>
                             <p class="text-gray-400 text-sm">Scanned Networks</p>
@@ -1059,7 +1065,7 @@
                             </svg>
                         </div>
                     </div>
-                </div>
+                </button>
             </div>
 
             <!-- Watchtower: live security alerts from the standalone watcher daemons -->
@@ -1427,7 +1433,7 @@
                         <option value="19200">19200</option>
                         <option value="57600">57600</option>
                     </select>
-                    <button onclick="scRefresh()" title="Rescan units and ports" class="bg-slate-700 hover:bg-slate-600 text-white px-3 py-2 rounded text-sm">↻</button>
+                    <button onclick="scRefresh()" title="Rescan units and ports" class="bg-slate-700 hover:bg-slate-600 text-white px-3 py-2 rounded text-sm" aria-label="Rescan units and ports">↻</button>
                     <button id="sc-start" onclick="scStart()" class="w-full sm:w-auto bg-Ragnar-600 hover:bg-Ragnar-700 text-white px-4 py-2 rounded text-sm whitespace-nowrap">Start</button>
                     <button id="sc-stop" onclick="scStop(false)" class="w-full sm:w-auto bg-slate-700 hover:bg-slate-600 text-white px-4 py-2 rounded text-sm whitespace-nowrap">Stop</button>
                 </div>
@@ -1490,7 +1496,7 @@
                                background:#1e293b;
                                box-shadow:0 8px 24px rgba(0,0,0,.45); display:flex;
                                transition:background-color .15s ease, border-color .15s ease;
-                               align-items:center; justify-content:center;">
+                               align-items:center; justify-content:center;" aria-label="Chat with Ragnar">
                     <svg width="26" height="26" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                               d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.86 9.86 0 01-4-.84L3 20l1.09-3.27A7.6 7.6 0 013 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"></path>
@@ -1519,13 +1525,13 @@
                             <div id="ragnar-chat-model" style="font-size:11px; color:#a5b4fc;">AI</div>
                         </div>
                         <button onclick="clearRagnarChat()" title="New chat"
-                                style="background:none;border:none;color:#94a3b8;cursor:pointer;padding:4px;">
+                                style="background:none;border:none;color:#94a3b8;cursor:pointer;padding:4px;" aria-label="New chat">
                             <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round"
                                       d="M12 4v16m8-8H4"></path></svg>
                         </button>
                         <button onclick="toggleRagnarChat()" title="Close"
-                                style="background:none;border:none;color:#94a3b8;cursor:pointer;padding:4px;">
+                                style="background:none;border:none;color:#94a3b8;cursor:pointer;padding:4px;" aria-label="Close">
                             <svg width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round"
                                       d="M6 18L18 6M6 6l12 12"></path></svg>
@@ -2485,7 +2491,7 @@
                                             <button onclick="bgpCollector('start')" class="bg-Ragnar-600 hover:bg-Ragnar-700 text-white px-3 py-2 rounded text-sm">Start</button>
                                             <button onclick="bgpCollector('stop')" class="bg-slate-700 hover:bg-slate-600 text-gray-200 px-3 py-2 rounded text-sm">Stop</button>
                                             <button onclick="bgpCollector('status')" class="bg-slate-700 hover:bg-slate-600 text-gray-200 px-3 py-2 rounded text-sm">Status</button>
-                                            <button onclick="bgpCollector('rib')" class="bg-slate-700 hover:bg-slate-600 text-gray-200 px-3 py-2 rounded text-sm" title="Show the learned Adj-RIB-In">RIB</button>
+                                            <button onclick="bgpCollector('rib')" class="bg-slate-700 hover:bg-slate-600 text-gray-200 px-3 py-2 rounded text-sm" title="Show the learned Adj-RIB-In" aria-label="Show the learned Adj-RIB-In">RIB</button>
                                         </div>
                                     </div>
                                     <div id="bgpc-results" class="hidden mt-2 overflow-x-auto text-sm"></div>
@@ -3990,18 +3996,18 @@
                             <span class="wifi-hm-divider"></span>
                             <div class="wifi-hm-history-group">
                                 <span class="wifi-hm-history-label">Wall</span>
-                                <button onclick="wifiHmUndoWall()" class="wifi-hm-icon-btn" title="Undo last wall">↺</button>
-                                <button onclick="wifiHmClearWalls()" class="wifi-hm-icon-btn wifi-hm-icon-btn-danger" title="Clear all walls">🗑</button>
+                                <button onclick="wifiHmUndoWall()" class="wifi-hm-icon-btn" title="Undo last wall" aria-label="Undo last wall">↺</button>
+                                <button onclick="wifiHmClearWalls()" class="wifi-hm-icon-btn wifi-hm-icon-btn-danger" title="Clear all walls" aria-label="Clear all walls">🗑</button>
                             </div>
                             <div class="wifi-hm-history-group">
                                 <span class="wifi-hm-history-label">AP</span>
-                                <button onclick="wifiHmUndoAp()" class="wifi-hm-icon-btn" title="Undo last AP node">↺</button>
-                                <button onclick="wifiHmClearAps()" class="wifi-hm-icon-btn wifi-hm-icon-btn-danger" title="Clear all AP nodes">🗑</button>
+                                <button onclick="wifiHmUndoAp()" class="wifi-hm-icon-btn" title="Undo last AP node" aria-label="Undo last AP node">↺</button>
+                                <button onclick="wifiHmClearAps()" class="wifi-hm-icon-btn wifi-hm-icon-btn-danger" title="Clear all AP nodes" aria-label="Clear all AP nodes">🗑</button>
                             </div>
                             <div class="wifi-hm-history-group">
                                 <span class="wifi-hm-history-label">Column</span>
-                                <button onclick="wifiHmUndoColumn()" class="wifi-hm-icon-btn" title="Undo last column">↺</button>
-                                <button onclick="wifiHmClearColumns()" class="wifi-hm-icon-btn wifi-hm-icon-btn-danger" title="Clear all columns">🗑</button>
+                                <button onclick="wifiHmUndoColumn()" class="wifi-hm-icon-btn" title="Undo last column" aria-label="Undo last column">↺</button>
+                                <button onclick="wifiHmClearColumns()" class="wifi-hm-icon-btn wifi-hm-icon-btn-danger" title="Clear all columns" aria-label="Clear all columns">🗑</button>
                             </div>
                             <span id="wifi-hm-design-status" class="text-[11px] text-gray-500"></span>
                             <span class="basis-full flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] text-gray-400 pt-2 mt-1 border-t border-slate-800/60">
@@ -4034,9 +4040,9 @@
                         <span class="wifi-hm-divider"></span>
                         <span class="text-[11px] text-gray-400 font-medium">Zoom</span>
                         <div class="wifi-hm-zoom-group">
-                            <button onclick="wifiHmZoom(0.8)" class="wifi-hm-zoom-btn" title="Zoom out">−</button>
+                            <button onclick="wifiHmZoom(0.8)" class="wifi-hm-zoom-btn" title="Zoom out" aria-label="Zoom out">−</button>
                             <span id="wifi-hm-zoom-pct" class="text-[11px] text-gray-300 font-mono w-12 text-center border-x border-slate-700">100%</span>
-                            <button onclick="wifiHmZoom(1.25)" class="wifi-hm-zoom-btn" title="Zoom in">+</button>
+                            <button onclick="wifiHmZoom(1.25)" class="wifi-hm-zoom-btn" title="Zoom in" aria-label="Zoom in">+</button>
                         </div>
                         <button onclick="wifiHmZoomReset()" class="wifi-hm-btn" title="Reset to the whole floor">⤢ Fit</button>
                         <span class="text-[11px] text-gray-500">scroll on the plan to zoom · drag to pan when zoomed</span>
@@ -4421,7 +4427,7 @@
                 <div class="glass rounded-xl p-6 max-w-md w-full mx-4">
                     <div class="flex items-center justify-between mb-4">
                         <h3 class="text-xl font-bold">Connect to Wi-Fi</h3>
-                        <button onclick="closeWifiConnectModal()" class="text-gray-400 hover:text-white">
+                        <button onclick="closeWifiConnectModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                             <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                             </svg>
@@ -4964,7 +4970,7 @@
                     <div class="glass rounded-xl w-full max-w-2xl flex flex-col overflow-hidden max-h-[calc(100vh-1rem)]">
                         <div class="flex items-center justify-between gap-2 p-3 border-b border-slate-700 flex-shrink-0">
                             <div class="flex items-center gap-2 min-w-0">
-                                <button onclick="xferPickerBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg flex-shrink-0">
+                                <button onclick="xferPickerBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg flex-shrink-0" aria-label="Back">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
                                 </button>
                                 <span class="font-semibold">Send from this unit</span>
@@ -5111,7 +5117,7 @@
                     <div class="glass rounded-xl w-full max-w-lg flex flex-col overflow-hidden max-h-[calc(100vh-1rem)]">
                         <div class="flex items-center justify-between gap-2 p-3 border-b border-slate-700 flex-shrink-0">
                             <div class="flex items-center gap-2 min-w-0">
-                                <button onclick="shareDestBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg flex-shrink-0">
+                                <button onclick="shareDestBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg flex-shrink-0" aria-label="Back">
                                     <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
                                 </button>
                                 <span id="share-dest-title" class="font-semibold truncate">Save to…</span>
@@ -5334,7 +5340,7 @@
                     <select id="rubber-ducky-unit" onchange="rubberDuckyUnitChanged()" title="Which Ragnar's USB HID to drive" class="bg-slate-800 border border-slate-700 rounded px-3 py-1.5 text-sm text-gray-300">
                         <option value="local">This unit</option>
                     </select>
-                    <button onclick="rubberDuckyRefreshUnits()" title="Rescan mesh units" class="bg-slate-700 hover:bg-slate-600 text-white px-2 py-1.5 rounded text-sm">↻</button>
+                    <button onclick="rubberDuckyRefreshUnits()" title="Rescan mesh units" class="bg-slate-700 hover:bg-slate-600 text-white px-2 py-1.5 rounded text-sm" aria-label="Rescan mesh units">↻</button>
                     <label class="flex items-center gap-1 text-xs text-gray-400 sm:ml-auto" title="Let another Ragnar on the mesh run Ducky payloads on THIS unit's USB HID. Requires the mesh secret armed on both units.">
                         <input type="checkbox" id="rubber-ducky-mesh-allow" onchange="rubberDuckyMeshAllowChanged()"> Allow mesh units to run payloads on this unit
                     </label>
@@ -5462,7 +5468,7 @@
                     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-700 pb-2 mb-3">
                         <span class="text-xs uppercase tracking-wide text-gray-400">Payloads</span>
                         <div class="flex items-center gap-2 flex-wrap">
-                            <button type="button" id="rubber-ducky-detected-badge" onclick="rubberDuckyHak5FilterForDetected()" class="hidden text-[11px] px-2 py-1 rounded-full border border-emerald-700 bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60" title="Filter payloads recommended for the detected host"></button>
+                            <button type="button" id="rubber-ducky-detected-badge" onclick="rubberDuckyHak5FilterForDetected()" class="hidden text-[11px] px-2 py-1 rounded-full border border-emerald-700 bg-emerald-900/40 text-emerald-300 hover:bg-emerald-900/60" title="Filter payloads recommended for the detected host" aria-label="Filter payloads recommended for the detected host"></button>
                             <button type="button" id="rubber-ducky-hak5-refresh" onclick="rubberDuckyLoadLibrary(true)" title="Reload installed and library payloads" class="text-xs bg-slate-700 hover:bg-slate-600 text-white px-2 py-1 rounded"><span class="inline-block">↺</span> Refresh</button>
                         </div>
                     </div>
@@ -5664,7 +5670,7 @@
                             <div class="flex items-center gap-1.5">
                                 <a href="/api/rubber-ducky/history/export?format=json&limit=100" download class="text-[11px] bg-slate-700 hover:bg-slate-600 text-white px-2 py-1 rounded" title="Download audit JSON with engagement metadata and risk/arming records">Export JSON</a>
                                 <a href="/api/rubber-ducky/history/export?format=csv&limit=100" download class="text-[11px] bg-slate-700 hover:bg-slate-600 text-white px-2 py-1 rounded" title="Download audit CSV with engagement metadata and risk/arming records">Export CSV</a>
-                                <button onclick="rubberDuckyLoadHistory()" class="text-xs bg-slate-700 hover:bg-slate-600 text-white px-2 py-1 rounded" title="Refresh run history">↺</button>
+                                <button onclick="rubberDuckyLoadHistory()" class="text-xs bg-slate-700 hover:bg-slate-600 text-white px-2 py-1 rounded" title="Refresh run history" aria-label="Refresh run history">↺</button>
                             </div>
                         </div>
                         <details id="rubber-ducky-engagement-box" class="mb-3 bg-slate-900/50 border border-slate-700 rounded p-2 text-xs">
@@ -5835,7 +5841,7 @@
                                         </select>
                                     </div>
                                     <button onclick="populateAirSnitchInterfaceDropdowns()" title="Refresh interfaces"
-                                        class="bg-slate-600 hover:bg-slate-500 text-white px-2 py-1 rounded text-xs transition-colors mb-0.5">↺</button>
+                                        class="bg-slate-600 hover:bg-slate-500 text-white px-2 py-1 rounded text-xs transition-colors mb-0.5" aria-label="Refresh interfaces">↺</button>
                                 </div>
                                 <div class="flex gap-2">
                                     <div class="flex-1">
@@ -5902,7 +5908,7 @@
                                     Run AirSnitch
                                 </button>
                                 <button onclick="refreshAirSnitchResults()" id="airsnitch-refresh-btn"
-                                    class="bg-slate-600 hover:bg-slate-500 text-white px-3 py-1.5 rounded text-sm transition-colors" title="Refresh results">↺</button>
+                                    class="bg-slate-600 hover:bg-slate-500 text-white px-3 py-1.5 rounded text-sm transition-colors" title="Refresh results" aria-label="Refresh results">↺</button>
                             </div>
                             <div id="airsnitch-status" class="text-xs text-gray-400 hidden"></div>
                             <!-- Install notice (shown when not installed) -->
@@ -6102,7 +6108,7 @@
             <div class="glass rounded-xl p-6 max-w-lg w-full mx-4 max-h-[90vh] overflow-y-auto">
                 <div class="flex items-center justify-between mb-4">
                     <h3 class="text-xl font-bold">Bluetooth Device Details</h3>
-                    <button onclick="closeBluetoothDeviceModal()" class="text-gray-400 hover:text-white">
+                    <button onclick="closeBluetoothDeviceModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                         <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                         </svg>
@@ -6731,7 +6737,7 @@
                 <div class="glass rounded-xl p-6 max-w-4xl w-full mx-4 max-h-[90vh] overflow-y-auto">
                     <div class="flex items-center justify-between mb-4">
                         <h3 class="text-xl font-semibold text-white" id="vuln-detail-title">Vulnerability Details</h3>
-                        <button onclick="closeVulnerabilityModal()" class="text-gray-400 hover:text-white">
+                        <button onclick="closeVulnerabilityModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                             <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                             </svg>
@@ -6937,10 +6943,10 @@
                         <div class="flex flex-col gap-2 mb-3 lg:flex-shrink-0">
                             <div class="flex items-center justify-between gap-2">
                                 <div class="flex items-center gap-1.5 min-w-0">
-                                    <button onclick="fileGoBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg transition-colors flex-shrink-0">
+                                    <button onclick="fileGoBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg transition-colors flex-shrink-0" aria-label="Back">
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
                                     </button>
-                                    <button onclick="fileGoUp()" title="Up one folder" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg transition-colors flex-shrink-0">
+                                    <button onclick="fileGoUp()" title="Up one folder" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg transition-colors flex-shrink-0" aria-label="Up one folder">
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7"></path></svg>
                                     </button>
                                     <h3 class="text-lg font-semibold ml-1">Files</h3>
@@ -7032,7 +7038,7 @@
                 <div class="glass rounded-xl w-full max-w-lg flex flex-col overflow-hidden max-h-[calc(100vh-1rem)]">
                     <div class="flex items-center justify-between gap-2 p-3 border-b border-slate-700 flex-shrink-0">
                         <div class="flex items-center gap-2 min-w-0">
-                            <button onclick="moveModalBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg flex-shrink-0">
+                            <button onclick="moveModalBack()" title="Back" class="p-1.5 bg-slate-700 hover:bg-slate-600 rounded-lg flex-shrink-0" aria-label="Back">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 19l-7-7m0 0l7-7m-7 7h18"></path></svg>
                             </button>
                             <span id="move-title" class="font-semibold truncate">Move to…</span>
@@ -7063,7 +7069,7 @@
                         </div>
                         <div class="flex items-center gap-2">
                             <button id="safe-lock-btn" onclick="lockSafe()" class="hidden bg-slate-700 hover:bg-slate-600 text-white px-3 py-1.5 rounded-lg text-sm transition-colors">Lock</button>
-                            <button onclick="closeSafe()" class="p-1.5 hover:bg-slate-700 rounded-lg transition-colors">
+                            <button onclick="closeSafe()" class="p-1.5 hover:bg-slate-700 rounded-lg transition-colors" aria-label="Close">
                                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                 </svg>
@@ -7104,7 +7110,7 @@
                 <div class="flex items-center gap-4 mb-6">
                     <span id="lamp-page-dot" class="w-5 h-5 rounded-full bg-gray-500 shrink-0"></span>
                     <div>
-                        <div id="lamp-page-state" class="text-4xl sm:text-5xl font-bold leading-none">--</div>
+                        <div id="lamp-page-state" class="text-4xl sm:text-5xl font-bold leading-none" aria-live="polite">--</div>
                         <div id="lamp-page-sub" class="text-sm text-gray-400 mt-2">Checking the bridge…</div>
                     </div>
                 </div>
@@ -7144,7 +7150,7 @@
                     <button onclick="lampCommand('magenta')" title="Magenta" aria-label="Magenta" class="w-10 h-10 rounded-full border border-white/20" style="background:#ff00ff"></button>
                     <button onclick="lampCommand('purple')" title="Purple" aria-label="Purple" class="w-10 h-10 rounded-full border border-white/20" style="background:#7c00ff"></button>
                 </div>
-                <div id="lamp-page-msg" class="text-sm text-gray-400">Alexa works too. Close the Magic Lantern app if commands stop landing.</div>
+                <div id="lamp-page-msg" class="text-sm text-gray-400" role="status" aria-live="polite">Alexa works too. Close the Magic Lantern app if commands stop landing.</div>
             </div>
         </div>
 
@@ -7493,7 +7499,7 @@
                     <div class="glass rounded-xl p-6 max-w-4xl w-full mx-4 max-h-[90vh] overflow-y-auto">
                         <div class="flex items-center justify-between mb-4">
                             <h3 id="netkb-detail-title" class="text-lg font-semibold">Entry Details</h3>
-                            <button onclick="closeNetkbModal()" class="text-gray-400 hover:text-white">
+                            <button onclick="closeNetkbModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                 </svg>
@@ -7927,7 +7933,7 @@
                                 </svg>
                                 <span id="traffic-host-modal-ip">Host Details</span>
                             </h3>
-                            <button onclick="closeTrafficHostModal()" class="text-gray-400 hover:text-white">
+                            <button onclick="closeTrafficHostModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                 </svg>
@@ -7954,7 +7960,7 @@
                                 </svg>
                                 Connection Details
                             </h3>
-                            <button onclick="closeTrafficConnectionModal()" class="text-gray-400 hover:text-white">
+                            <button onclick="closeTrafficConnectionModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                 </svg>
@@ -7982,7 +7988,7 @@
                                     <p id="traffic-port-modal-service" class="text-sm text-gray-400"></p>
                                 </div>
                             </div>
-                            <button onclick="closeTrafficPortModal()" class="text-gray-400 hover:text-white transition-colors">
+                            <button onclick="closeTrafficPortModal()" class="text-gray-400 hover:text-white transition-colors" aria-label="Close">
                                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                 </svg>
@@ -8547,7 +8553,7 @@
                     <div class="glass rounded-xl p-4 sm:p-6 max-w-3xl w-full max-h-[95vh] sm:max-h-[90vh] overflow-y-auto">
                         <div class="flex items-center justify-between mb-4">
                             <h3 class="text-xl font-bold">Target Credentials</h3>
-                            <button onclick="closeCredentialsModal()" class="text-gray-400 hover:text-white">
+                            <button onclick="closeCredentialsModal()" class="text-gray-400 hover:text-white" aria-label="Close">
                                 <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                                 </svg>
@@ -10799,7 +10805,7 @@
                     <h2 id="hdp-ip" class="text-2xl font-bold font-mono"></h2>
                     <p id="hdp-hostname" class="text-gray-400 text-sm mt-1"></p>
                 </div>
-                <button onclick="closeHostPanel()" class="p-2 hover:bg-slate-700 rounded-lg transition-colors">
+                <button onclick="closeHostPanel()" class="p-2 hover:bg-slate-700 rounded-lg transition-colors" aria-label="Close">
                     <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                     </svg>
@@ -10887,7 +10893,7 @@
             <label class="wifi-hm-chip" id="wifi-fs-zb-label" style="opacity:.4;cursor:not-allowed" title="Connect a HuginnESP companion to sniff Zigbee / 802.15.4"><input type="checkbox" id="wifi-fs-zb" disabled class="accent-amber-500 w-3.5 h-3.5"> <span style="color:#fbbf24">🐝 Zigbee</span></label>
             <label class="wifi-hm-chip" id="wifi-fs-ble-label" style="opacity:.4;cursor:not-allowed" title="Passive BLE link-layer monitor — needs an nRF / Bluefruit LE sniffer on USB"><input type="checkbox" id="wifi-fs-ble" disabled class="w-3.5 h-3.5" style="accent-color:#e879f9"> <span style="color:#e879f9">🛡 BLE</span></label>
             <span id="wifi-fs-status" class="wifi-fs-meta wifi-fs-status"></span>
-            <button onclick="wifiToggleFullscreen()" class="wifi-fs-close" title="Exit full screen (Esc)">✕</button>
+            <button onclick="wifiToggleFullscreen()" class="wifi-fs-close" title="Exit full screen (Esc)" aria-label="Exit full screen (Esc)">✕</button>
         </div>
         <div class="wifi-fs-body">
             <div class="wifi-fs-main">
@@ -10924,9 +10930,8 @@
     </div>
 
     <!-- JavaScript -->
-    <script src="/web/scripts/skyview.js?v=20260822-mobile-opacity"></script>
-    <script src="/web/scripts/skyview_vr.js?v=20260822-rich-info-panel"></script>
-    <script src="/web/scripts/ragnar_modern.js?v=20261226-lamp-screen"></script>
+    <!-- SkyView/VR and the kiosk keyboard load lazily (see _LAZY_ASSETS). -->
+    <script src="/assets/ragnar_modern.e135c1be4da8.min.js"></script>
 
 
 
@@ -11179,6 +11184,5 @@ setInterval(runBatteryTelemetry, 60000);
     <div id="rgw-pop-backdrop" class="hidden" aria-hidden="true"></div>
     <div id="rgw-pop" class="hidden" role="dialog" aria-labelledby="rgw-pop-title"></div>
 
-    <script src="/web/scripts/kiosk_keyboard.js?v=20261203-osk"></script>
 </body>
 </html>

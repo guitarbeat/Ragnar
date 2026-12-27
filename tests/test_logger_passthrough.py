@@ -5,6 +5,7 @@ Its methods were (self, message) only, so the stdlib style
 inside except blocks, ending the loop the handler was meant to protect.
 """
 import logging
+import os
 import uuid
 
 import pytest
@@ -22,7 +23,10 @@ class _Capture(logging.Handler):
 
 
 @pytest.fixture
-def log():
+def log(monkeypatch):
+    # Appliance profile floors non-tty loggers at INFO; this fixture is
+    # about call-form passthrough at DEBUG, so opt in explicitly.
+    monkeypatch.setenv("RAGNAR_LOG_LEVEL", "DEBUG")
     lg = Logger(name="test-passthrough-%s" % uuid.uuid4().hex,
                 level=logging.DEBUG, enable_file_logging=False)
     cap = _Capture()

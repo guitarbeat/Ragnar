@@ -40,14 +40,70 @@ class VerticalFilter(logging.Filter):
     def filter(self, record):
         return 'Vertical' not in record.getMessage()
 
+def _appliance_level(requested):
+    """INFO floor for the appliance (service) profile.
+
+    Callers all over the tree ask for DEBUG at import time. On the Pi the
+    process runs under systemd with stdout going to the journal, where a
+    DEBUG firehose costs SD/journal writes and buries the lines that
+    matter, so a non-tty process is floored at INFO unless the operator
+    explicitly opts in with RAGNAR_LOG_LEVEL=DEBUG (or any level name).
+    At a real terminal the requested level is honoured as before.
+    """
+    env = (os.environ.get("RAGNAR_LOG_LEVEL") or "").strip().upper()
+    if env:
+        return getattr(logging, env, requested) if isinstance(
+            getattr(logging, env, None), int) else requested
+    try:
+        interactive = sys.stdout is not None and sys.stdout.isatty()
+    except Exception:
+        interactive = False
+    if interactive:
+        return requested
+    return max(requested, logging.INFO)
+
+
+def _file_logging_wanted(requested):
+    """One sink on the appliance: the journal (stdout), not journal + file.
+
+    Writing every line twice (console and a rotating file under data/)
+    doubles the SD writes for no extra information, since systemd already
+    keeps the journal. A file sink is still available on purpose:
+    RAGNAR_LOG_FILE=1, or an interactive terminal session. An explicit
+    enable_file_logging=False always wins.
+    """
+    if not requested:
+        return False
+    env = (os.environ.get("RAGNAR_LOG_FILE") or "").strip().lower()
+    if env in ("1", "true", "yes"):
+        return True
+    if env in ("0", "false", "no"):
+        return False
+    try:
+        return bool(sys.stdout is not None and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 class Logger:
     LOGS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'logs')
 
-    def __init__(self, name, level=logging.DEBUG, enable_file_logging=True):
+    def __init__(self, name, level=logging.INFO, enable_file_logging=True):
         self.logger = logging.getLogger(name)
+        level = _appliance_level(level)
         self.logger.setLevel(level)
         self.logger.propagate = False  # Prevent duplicate logs via root logger
-        self.enable_file_logging = enable_file_logging
+        self.enable_file_logging = _file_logging_wanted(enable_file_logging)
+        # Handler guard: logging.getLogger(name) is a process-wide singleton,
+        # and several modules (plus re-imports under tests / the web app)
+        # construct Logger with the same name. Without this guard every
+        # construction stacked another console+file handler pair on the same
+        # logger and each line was emitted once per construction.
+        if getattr(self.logger, "_ragnar_configured", False):
+            for handler in self.logger.handlers:
+                handler.setLevel(level)
+            return
+        self.logger._ragnar_configured = True
 
         vertical_filter = VerticalFilter()
 

@@ -190,6 +190,8 @@ class Pages(unittest.TestCase):
         clk.t += 1
         self.assertEqual(pc.next(), "system")
         clk.t += 1
+        self.assertEqual(pc.next(), "lamp")
+        clk.t += 1
         self.assertEqual(pc.next(), "dashboard")
         clk.t += 1
         pc.next()
