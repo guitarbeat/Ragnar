@@ -11899,15 +11899,23 @@ def _lcd_status():
     service = _lcd_service_state("ragnar.service")
     kiosk = _lcd_service_state("ragnar-kiosk.service")
     fresh = age is not None and age <= _LCD_STALE_S
-    active = bool(present and driver_running and fresh)
+    sleeping = bool(getattr(shared_data, "fb_sleeping", False))
+    sleep_status = getattr(shared_data, "fb_sleep_status", None) or {}
+    active = bool(present and driver_running and (fresh or sleeping))
     checks = [
         ("fb0 device present", present,
          _LCD_FB_DEV if present else "missing - check dtoverlay=piscreen,drm"),
         ("fb0 driver is ili9486", bool(fb_name and "ili9486" in fb_name.lower()), fb_name or "n/a"),
         ("fb0 size 480x320", size in ("480,320", "320,480"), size or "n/a"),
         ("Ragnar fb entrypoint running", driver_running, main_file or "unknown"),
-        ("Frames reaching the glass", fresh,
-         f"{frames} frames, last {age}s ago" if age is not None else "no frame yet"),
+        ("Frames reaching the glass", fresh or sleeping,
+         (f"screen asleep ({sleep_status.get('reason') or 'idle'}), "
+          f"{frames} frames before sleep") if sleeping else
+         (f"{frames} frames, last {age}s ago" if age is not None else "no frame yet")),
+        ("Screen sleep", True,
+         (f"asleep, wakes on tap; sleep after "
+          f"{sleep_status.get('sleep_seconds', 120)}s idle") if sleeping else
+         f"awake; sleeps after {sleep_status.get('sleep_seconds', 120)}s idle"),
         ("Text console off the panel (fbcon unbound)", not fbcon_bound,
          "vtcon1 bind=" + str(vtcon1) + (" (bound: " + ", ".join(fbcon_bound) + ")" if fbcon_bound else "")),
         ("ragnar.service active", service == "active", service),
@@ -11930,8 +11938,28 @@ def _lcd_status():
         "service_exec": main_file or None,
         "frames": frames,
         "last_frame_age_s": age,
+        "screen_sleeping": sleeping,
+        "screen_sleep": sleep_status,
         "checks": [{"name": n, "ok": bool(ok), "detail": d} for n, ok, d in checks],
     }
+
+
+@app.route('/api/lcd/sleep', methods=['POST'])
+def lcd_sleep():
+    """Manual screen sleep/wake: touch the renderer's trigger file."""
+    payload = request.get_json(silent=True) or {}
+    action = str(payload.get('action') or 'sleep').lower()
+    if action not in ('sleep', 'wake'):
+        return jsonify({"success": False, "error": "action must be sleep or wake"}), 400
+    path = ('/tmp/ragnar-screen-sleep-now' if action == 'sleep'
+            else '/tmp/ragnar-screen-wake')
+    try:
+        with open(path, 'w') as fh:
+            fh.write(action)
+    except OSError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+    return jsonify({"success": True, "action": action,
+                    "screen_sleeping": bool(getattr(shared_data, "fb_sleeping", False))})
 
 
 @app.route('/api/lcd/status', methods=['GET'])

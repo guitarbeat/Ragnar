@@ -365,8 +365,11 @@ _FACTS = fx.FactsCache(
 # Idle (5 min) + night (23:00-07:00 America/Chicago) dim by pixel scaling
 # in Fb0EPDHelper._blit. GPIO22 is kernel-owned (piscreen led-gpios +
 # gpio=22=op,dl + tft-backlight-on.service) and binary, so it is never
-# toggled from here. Config: fb_dim_idle_s / fb_dim_factor / fb_night_dim.
+# toggled for dimming (sleep drives it low, see SleepController).
+# Config: fb_dim_idle_s / fb_dim_factor / fb_night_dim / screen_sleep_seconds.
 _DIM = fx.DimController()
+_SLEEP = fx.SleepController()  # screen sleep: idle/manual blank + backlight off
+_SLEEP_APPLIED = False         # blank actually pushed to the glass
 _INPUT_STOP = threading.Event()
 _GPIO_KEY = None
 _ROTATION = 0
@@ -382,17 +385,66 @@ def _invalidate_frame() -> None:
         helper._last_packed = None
 
 
+def _apply_sleep_transition(action: str, source: str) -> None:
+    """Push a sleep/wake transition to the glass (best-effort, logged)."""
+    global _SLEEP_APPLIED
+    helper = getattr(shared_data, "epd_helper", None)
+    shared_data.fb_sleeping = _SLEEP.is_sleeping()
+    shared_data.fb_sleep_status = _SLEEP.status()
+    if action == "sleep":
+        if helper is not None and hasattr(helper, "blank_screen"):
+            report = helper.blank_screen()
+            _SLEEP_APPLIED = True
+            logger.info(f"fb screen sleep ({source}): {report}")
+        else:
+            _SLEEP_APPLIED = False
+            logger.info(f"fb screen sleep ({source}): helper not ready, will blank on first blit")
+    elif action == "wake":
+        _SLEEP_APPLIED = False
+        if helper is not None and hasattr(helper, "wake_screen"):
+            report = helper.wake_screen()
+            logger.info(f"fb screen wake ({source}): {report}")
+        _invalidate_frame()
+
+
+def _poll_screen_sleep(source: str = "poll") -> None:
+    """Manual sleep/wake files + idle timeout. Cheap; call every loop."""
+    cfg = getattr(shared_data, "config", None) or {}
+    raw = cfg.get(fx.CFG_SCREEN_SLEEP_S,
+                  cfg.get(fx.CFG_SCREEN_SLEEP_S_ALIAS, fx.DEFAULT_SCREEN_SLEEP_S))
+    _SLEEP.set_idle_s(raw)
+    if fx.consume_trigger_file(fx.WAKE_FILE):
+        if _SLEEP.wake("wake file"):
+            _apply_sleep_transition("wake", "wake file")
+        return
+    if fx.consume_trigger_file(fx.SLEEP_NOW_FILE):
+        if _SLEEP.sleep_now("manual"):
+            _apply_sleep_transition("sleep", "sleep-now file")
+        elif not _SLEEP_APPLIED:
+            _apply_sleep_transition("sleep", "sleep-now file (retry)")
+        return
+    if _SLEEP.poll() == "sleep":
+        _apply_sleep_transition("sleep", f"idle {_SLEEP.idle_s:.0f}s")
+    elif _SLEEP.is_sleeping() and not _SLEEP_APPLIED:
+        _apply_sleep_transition("sleep", "retry blank")
+    shared_data.fb_sleeping = _SLEEP.is_sleeping()
+    shared_data.fb_sleep_status = _SLEEP.status()
+
+
 def _next_page(source: str = "key") -> None:
-    # First tap while dimmed and/or ambient only wakes (brightness and/or
-    # owner view); it must not also change page. Both controllers always
-    # record the activity so one tap can wake both.
+    # First tap while asleep, dimmed and/or ambient only wakes; it must
+    # not also change page. All controllers record the activity so one
+    # tap can wake everything.
+    sleep_wake = _SLEEP.note_activity()
+    if sleep_wake:
+        _apply_sleep_transition("wake", source)
     dim_wake = _DIM.note_activity()
     ambient_wake = _AMBIENT.note_activity()
-    if dim_wake or ambient_wake:
+    if sleep_wake or dim_wake or ambient_wake:
         _invalidate_frame()
         logger.info(
-            f"fb wake ({source}, dim={dim_wake}, owner={ambient_wake}); "
-            f"page unchanged ({_PAGES.current()})")
+            f"fb wake ({source}, sleep={sleep_wake}, dim={dim_wake}, "
+            f"owner={ambient_wake}); page unchanged ({_PAGES.current()})")
         return
     page = _PAGES.next()
     _FACTS.refresh_for_page(page)  # page entry: fresh facts for that page
@@ -403,9 +455,19 @@ def _start_page_inputs() -> None:
     """Touch tap and/or a GPIO button advance the page."""
     global _GPIO_KEY
     cfg = getattr(shared_data, "config", None) or {}
-    global _DIM, _AMBIENT
+    global _DIM, _AMBIENT, _SLEEP
     _DIM = fx.DimController.from_config(cfg)
     _AMBIENT = fx.AmbientController.from_config(cfg)
+    _was_sleeping = _SLEEP.is_sleeping()
+    _SLEEP = fx.SleepController.from_config(cfg)
+    if _was_sleeping:
+        _SLEEP.sleep_now("manual")
+    shared_data.fb_sleeping = _SLEEP.is_sleeping()
+    shared_data.fb_sleep_status = _SLEEP.status()
+    logger.info(
+        f"fb screen sleep: after {_SLEEP.idle_s:.0f}s idle "
+        f"(0 = never); touch {fx.SLEEP_NOW_FILE} = sleep now, "
+        f"{fx.WAKE_FILE} = wake; first tap wakes, page unchanged")
     logger.info(
         f"fb dim: idle {_DIM.idle_s:.0f}s factor {_DIM.factor} "
         f"night_dim={_DIM.night_dim} (pixel scaling; GPIO22 untouched)")
@@ -468,6 +530,7 @@ def _patch_page_sleep() -> None:
             wd0 = wd_check() if wd_check else None
             end = time.monotonic() + max(0.2, delay)
             while time.monotonic() < end and not self.shared_data.display_should_exit:
+                _poll_screen_sleep("page sleep")
                 if fx.consume_trigger_file():
                     _next_page("trigger file")
                 if _PAGES.seq != seq0:
@@ -510,6 +573,14 @@ def _patch_photopainter_dashboard_layout() -> None:
     )
 
     def _render_main_pp_dashboard(self, image, draw, W, H):
+        if _SLEEP.is_sleeping():
+            # Asleep: no page paint at all. Touch listener still polls.
+            try:
+                image.paste(fx.black_frame((W, H)), (0, 0))
+            except Exception:
+                pass
+            shared_data.fb_paint_unchanged = True
+            return
         page = _PAGES.current()
         # Page entry by auto-return (tap entry refreshes in _next_page):
         # force-refresh exactly the facts the new page draws.
@@ -1093,6 +1164,29 @@ class Fb0EPDHelper:
         except OSError as exc:
             logger.warning(f"fb0 clear failed: {exc}")
 
+    def _backlight_gpio(self):
+        cfg = getattr(shared_data, "config", None) or {}
+        try:
+            return int(cfg.get(fx.CFG_BACKLIGHT_GPIO, fx.DEFAULT_BACKLIGHT_GPIO))
+        except (TypeError, ValueError):
+            return fx.DEFAULT_BACKLIGHT_GPIO
+
+    def blank_screen(self) -> dict:
+        """Sleep: black frame first, then panel power off (best-effort)."""
+        self.clear()
+        report = fx.set_screen_power(
+            False, fb_path=self.fb_path, backlight_gpio=self._backlight_gpio())
+        self._last_packed = None
+        return report
+
+    def wake_screen(self) -> dict:
+        """Wake: panel power on; next blit repaints (packed cache cleared)."""
+        report = fx.set_screen_power(
+            True, fb_path=self.fb_path, backlight_gpio=self._backlight_gpio())
+        self._last_packed = None
+        self._last_dim_factor = 1.0
+        return report
+
     def sleep(self):
         return None
 
@@ -1173,6 +1267,14 @@ class Fb0EPDHelper:
 
     def _blit(self, image) -> None:
         try:
+            _poll_screen_sleep("blit")
+            if _SLEEP.is_sleeping():
+                # Asleep: stop repainting. Heartbeat keeps web status
+                # honest (sleeping, not stale/dead); touch still polls.
+                shared_data.fb_sleeping = True
+                self._heartbeat()
+                return
+            shared_data.fb_sleeping = False
             # Idle/night dim transition must reach the glass even when the
             # painted frame is unchanged, so it defeats the short circuit.
             dim_factor = _DIM.brightness_factor()
@@ -1327,6 +1429,13 @@ def start_display():
     shared_data.display_should_exit = False
     shared_data.epd_helper = Fb0EPDHelper()
     shared_data.epd_helper.rotation = rotation
+    # A previous run may have left the panel blanked/backlight low
+    # (screen sleep); start awake so the start-up frame is visible.
+    # A pending sleep-now file re-blanks on the first poll.
+    try:
+        logger.info(f"fb panel power on at start: {shared_data.epd_helper.wake_screen()}")
+    except Exception as exc:
+        logger.warning(f"fb panel power on at start failed: {exc}")
     shared_data.screen_reversed = 0
     fb_w, fb_h = shared_data.epd_helper.width, shared_data.epd_helper.height
     display = Display(shared_data)
@@ -1371,6 +1480,8 @@ def _draw_stopped_frame() -> None:
     if helper is None:
         return
     try:
+        if _SLEEP.wake("shutdown"):
+            _apply_sleep_transition("wake", "shutdown")
         size = (shared_data.width, shared_data.height)
         img = fx.render_stopped_frame(size, fontdir=getattr(shared_data, "fontdir", None))
         helper.display_full(img)

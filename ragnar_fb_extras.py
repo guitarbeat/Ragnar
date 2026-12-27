@@ -99,6 +99,13 @@ CFG_PAGE_TOUCH = "fb_page_touch"            # tap the touchscreen = next page
 CFG_DIM_IDLE_S = "fb_dim_idle_s"            # idle seconds before dimming; 0 = never
 CFG_DIM_FACTOR = "fb_dim_factor"            # pixel scale while dimmed (0..1)
 CFG_NIGHT_DIM = "fb_night_dim"              # dim 23:00-07:00 local even if recently used
+CFG_SCREEN_SLEEP_S = "screen_sleep_seconds"  # idle seconds before screen sleeps; 0 = never
+CFG_SCREEN_SLEEP_S_ALIAS = "fb_screen_sleep_s"
+CFG_BACKLIGHT_GPIO = "fb_backlight_gpio"    # BCM pin for TFT backlight; -1 = never drive it
+DEFAULT_SCREEN_SLEEP_S = 120                # ambient 30 s -> sleep 120 s (night dim applies first at night)
+DEFAULT_BACKLIGHT_GPIO = 22                 # MPI3501 backlight, same pin tft-backlight-on drives
+SLEEP_NOW_FILE = "/tmp/ragnar-screen-sleep-now"  # touch = sleep now (consumed)
+WAKE_FILE = "/tmp/ragnar-screen-wake"            # touch = wake now (consumed)
 DEFAULT_DIM_IDLE_S = 300                    # 5 minutes
 DEFAULT_DIM_FACTOR = 0.22
 NIGHT_DIM_START_H = 23
@@ -414,6 +421,184 @@ class DimController:
             if was_dimmed:
                 self._wake_until = now + DIM_WAKE_GRACE_S
             return was_dimmed
+
+
+# ---------------------------------------------------------------- screen sleep
+# Sleep = black frame + FBIOBLANK powerdown + backlight GPIO low. The
+# backlight pin is driven the same way tft-backlight-on.service drives it
+# at boot (pinctrl set 22 op dh); sleep is op dl, wake is op dh again.
+# No /sys/class/backlight exists on this panel. Every step is best-effort
+# and reported, so a method that does nothing on this driver never blocks
+# the black frame, which always works.
+
+FBIOBLANK = 0x4611
+FB_BLANK_UNBLANK = 0
+FB_BLANK_POWERDOWN = 4
+FB_BLANK_SYSFS = "/sys/class/graphics/fb0/blank"
+
+
+class SleepController:
+    """Screen sleep state. Thread-safe; clock injectable for tests.
+
+    Sleeping after ``idle_s`` with no tap/key (0 = never), or immediately
+    via ``sleep_now()`` (manual file / web). ``note_activity()`` returns
+    True when the tap was consumed to wake, so the caller must NOT also
+    change page. ``poll()`` returns "sleep" exactly once on the idle
+    transition so the caller can blank the glass.
+    """
+
+    def __init__(self, idle_s=DEFAULT_SCREEN_SLEEP_S, clock=time.monotonic):
+        self.idle_s = float(idle_s or 0)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last_activity = clock()
+        self._sleeping = False
+        self._reason = None
+        self._since = None
+
+    @classmethod
+    def from_config(cls, cfg):
+        cfg = cfg or {}
+        raw = cfg.get(CFG_SCREEN_SLEEP_S, cfg.get(CFG_SCREEN_SLEEP_S_ALIAS,
+                                                  DEFAULT_SCREEN_SLEEP_S))
+        try:
+            idle = float(raw)
+        except (TypeError, ValueError):
+            idle = DEFAULT_SCREEN_SLEEP_S
+        return cls(idle_s=idle)
+
+    def set_idle_s(self, value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self.idle_s = value
+
+    def is_sleeping(self) -> bool:
+        with self._lock:
+            return self._sleeping
+
+    def idle_for(self, now=None) -> float:
+        with self._lock:
+            now = self._clock() if now is None else now
+            return max(0.0, now - self._last_activity)
+
+    def poll(self, now=None):
+        """Idle transition check. Returns "sleep" once, else None."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            if (not self._sleeping and self.idle_s > 0
+                    and now - self._last_activity >= self.idle_s):
+                self._sleeping = True
+                self._reason = "idle"
+                self._since = now
+                return "sleep"
+            return None
+
+    def sleep_now(self, reason="manual", now=None) -> bool:
+        """Enter sleep immediately. True if this call transitioned."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            if self._sleeping:
+                return False
+            self._sleeping = True
+            self._reason = reason
+            self._since = now
+            return True
+
+    def wake(self, reason="wake", now=None) -> bool:
+        """Leave sleep and reset the idle timer. True if was sleeping."""
+        with self._lock:
+            now = self._clock() if now is None else now
+            was = self._sleeping
+            self._sleeping = False
+            self._reason = None
+            self._since = None
+            self._last_activity = now
+            return was
+
+    def note_activity(self, now=None) -> bool:
+        """Record a tap/key. True = consumed as wake (no page change)."""
+        return self.wake("tap", now=now)
+
+    def status(self, now=None) -> dict:
+        with self._lock:
+            now = self._clock() if now is None else now
+            return {
+                "sleeping": self._sleeping,
+                "reason": self._reason,
+                "sleep_seconds": self.idle_s,
+                "idle_s": round(max(0.0, now - self._last_activity), 1),
+                "asleep_for_s": (round(now - self._since, 1)
+                                 if self._sleeping and self._since else None),
+            }
+
+
+def set_screen_power(on, fb_path="/dev/fb0", blank_sysfs=FB_BLANK_SYSFS,
+                     backlight_gpio=DEFAULT_BACKLIGHT_GPIO,
+                     _ioctl=None, _write=None, _run=None) -> dict:
+    """Best-effort panel power on/off. Returns {method: ok/error} report.
+
+    Off: FBIOBLANK powerdown, sysfs blank=4, backlight GPIO low.
+    On: backlight GPIO high first (boot service order), sysfs blank=0,
+    FBIOBLANK unblank. GPIO -1/None skips the pin entirely.
+    """
+    import shutil
+    report = {}
+
+    def ioctl_blank(value):
+        if _ioctl is not None:
+            return _ioctl(fb_path, FBIOBLANK, value)
+        import fcntl
+        with open(fb_path, "r+b") as fb:
+            return fcntl.ioctl(fb, FBIOBLANK, value)
+
+    def write_sysfs(value):
+        if _write is not None:
+            return _write(blank_sysfs, value)
+        with open(blank_sysfs, "w") as fh:
+            fh.write(value)
+
+    def pinctrl(level):
+        pin = int(backlight_gpio)
+        if _run is not None:
+            return _run(["pinctrl", "set", str(pin), "op", level])
+        exe = "/usr/local/bin/pinctrl"
+        if not os.path.exists(exe):
+            exe = shutil.which("pinctrl")
+        if not exe:
+            raise FileNotFoundError("pinctrl not found")
+        r = subprocess.run([exe, "set", str(pin), "op", level],
+                           capture_output=True, text=True, timeout=2)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "pinctrl failed").strip()[:120])
+        return r.returncode
+
+    steps = []
+    gpio_ok = backlight_gpio is not None and int(backlight_gpio) >= 0
+    if on:
+        if gpio_ok:
+            steps.append(("backlight_gpio", lambda: pinctrl("dh")))
+        steps.append(("sysfs_blank", lambda: write_sysfs("0")))
+        steps.append(("fbioblank", lambda: ioctl_blank(FB_BLANK_UNBLANK)))
+    else:
+        steps.append(("fbioblank", lambda: ioctl_blank(FB_BLANK_POWERDOWN)))
+        steps.append(("sysfs_blank", lambda: write_sysfs("4")))
+        if gpio_ok:
+            steps.append(("backlight_gpio", lambda: pinctrl("dl")))
+    for name, fn in steps:
+        try:
+            fn()
+            report[name] = "ok"
+        except Exception as exc:
+            report[name] = f"error: {exc}"[:160]
+    return report
+
+
+def black_frame(size):
+    """Pure black RGB frame (sleep preview / blank canvas)."""
+    return Image.new("RGB", tuple(size), (0, 0, 0))
 
 
 def apply_dim(image, factor):

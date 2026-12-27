@@ -712,6 +712,7 @@ class SharedData:
             "ref_height": default_profile["ref_height"],
             "epd_type": DEFAULT_EPD_TYPE,
             "screen_reversed": 180 if default_profile.get("default_flip", False) else 0,
+            "screen_sleep_seconds": 120,
             "gc9a01_mascot_color": "#96C8FF",
             "ssd1306_i2c_address": "0x3C",
             "lcd1602_i2c_address": "0x27",
