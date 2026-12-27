@@ -1,0 +1,30 @@
+# Pwnagotchi whitelist DRAFT - NOT APPLIED
+# Lane A read-only verify, 2026-12-26 evening CST (Pi clock 2026-12-27T01:21Z)
+# Source: iw wlan0 link/info, ip route/neigh, /etc/hosts on RagnarPwn. No scanning done by Lane A.
+#
+# Verified facts:
+#   Home SSID:        Wi-Fi, Wi-Not?
+#   Home BSSID (5GHz, ch 36, 5180 MHz): de:36:0c:fd:53:50
+#   Gateway:          192.168.0.1, MAC de:36:0c:fd:53:51 (from ip neigh, REACHABLE)
+#                     Note gateway MAC differs from BSSID in last octet (51 vs 50).
+#   Pi wlan0:         192.168.0.35/24, MAC d8:3a:dd:41:5b:c3, managed mode
+#   DNS/search:       192.168.0.1 / ht.home
+#
+# Unknown, do NOT invent:
+#   Echo MAC/IP:      not identifiable from ARP table or /etc/hosts (hosts has no LAN entries;
+#                     ARP has many unlabeled REACHABLE entries). TODO: confirm from router/Alexa app.
+#   Lamp network id:  MELK-OA21 lamp is BLE via matter-lamp bridge, no WiFi MAC known.
+#                     TODO: add only if a WiFi identifier is confirmed from a trusted source.
+#
+# Merge into pwnagotchi config.toml under [main] after Aaron review. Do not apply as-is
+# without checking the existing config (Lane A could not read /etc/pwnagotchi, permission denied).
+
+[main]
+whitelist = [
+  "Wi-Fi, Wi-Not?",
+  "de:36:0c:fd:53:50",
+  "de:36:0c:fd:53:51",
+  "d8:3a:dd:41:5b:c3",
+  # TODO Echo MAC - unknown, confirm before adding
+  # TODO lamp WiFi MAC - unknown / likely BLE-only, confirm before adding
+]
